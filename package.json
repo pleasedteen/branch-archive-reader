@@ -1,0 +1,23 @@
+{
+  "name": "lab-archive-service",
+  "version": "1.0.0",
+  "description": "Local streaming binary-archive reading service for laboratory instrument result review (TypeScript + Node.js)",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server.js",
+    "replay": "node dist/replay.js",
+    "replay:ts": "node src/replay.ts",
+    "cli": "node dist/cli.js",
+    "clean": "rm -rf dist .replay-data"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
