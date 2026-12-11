@@ -103,6 +103,11 @@ function forkSegments(parent: SegmentedContent): SegmentedContent {
   return child;
 }
 
+/** Public alias used by the re-upload replay to branch from verified content. */
+export function cloneSegments(parent: SegmentedContent): SegmentedContent {
+  return forkSegments(parent);
+}
+
 interface RawRecord {
   header: RecordHeaderFields;
   payload: Buffer;
@@ -442,4 +447,245 @@ export function buildTruncatedTailArchive(archiveId = 'replay-trunc'): Truncated
   expectations.push({ versionId: 2, parentId: 1, recordType: 2, status: 'corrupt', reason: 'RECORD_TRUNCATED', restoredSize: h2.restoredSize });
 
   return { archiveId, label, chunks, expectations, contentByVersion, goodVersionId: 1, partialVersionId: 2 };
+}
+
+// ---------------------------------------------------------------------------
+// Re-upload scenario: one 64 MiB near-incompressible FULL root plus 12 derived
+// versions, each an equal-length (<= 4 KiB) replacement of a span in its
+// parent. A single derived id (RE_UPLOAD_ID) is then re-uploaded twice:
+//
+//   pass A   the archive as built (all 13 versions readable, the oracle)
+//   pass B   same ids; RE_UPLOAD_ID carries fresh replacement bytes
+//   pass C   same ids; RE_UPLOAD_ID's frame has a corrupted trailing checksum
+//
+// Pass A's RE_UPLOAD_ID instance and every branch that descended from it must
+// keep serving exactly the bytes and ETag they were verified under, no matter
+// how the id is re-uploaded later. Pass C's failed frame must be reported as
+// the reason of *that* upload (TRAILER_CRC_MISMATCH) while leaving pass A/B
+// readable bytes untouched. Storage must stay bounded across all uploads.
+// ---------------------------------------------------------------------------
+
+export const RE_UPLOAD_FULL_BYTES = 64 * 1024 * 1024;
+export const RE_UPLOAD_DERIVED_COUNT = 12;
+/** Primary derived version id that is re-uploaded (parent of the branch). */
+export const RE_UPLOAD_PRIMARY_ID = 13;
+/** Grandchild of the primary derived version, descended from pass A. */
+export const RE_UPLOAD_DESCENDANT_ID = 14;
+
+/** Parent of a derived version id; always strictly earlier in the archive. */
+export function reUploadParentFor(versionId: number): number {
+  if (versionId === 7) return 3; // one non-linear branch
+  return versionId - 1;
+}
+
+interface ReuploadBase {
+  base: Buffer;
+  rootContent: SegmentedContent;
+  archiveHeader: Buffer;
+  fullHeader: RecordHeaderFields;
+  /** Replacement coordinate + original bytes for each derived version. */
+  spans: Map<number, { offset: number; oldLen: number; oldData: Buffer }>;
+}
+
+function buildReuploadBase(): ReuploadBase {
+  const base = Buffer.alloc(RE_UPLOAD_FULL_BYTES);
+  fillRandom(base, 0x6c9e21b7);
+  const baseCrc = crc32(base) >>> 0;
+  const rootContent = SegmentedContent.fromBuffer(base);
+  const archiveHeader = writeArchiveHeader('labarc replay: re-upload instance pinning', 1700000004000);
+  const fullHeader: RecordHeaderFields = {
+    recordType: 1, versionId: 1, parentId: 0, restoredSize: base.length,
+    codec: CODEC_RAW, payloadLength: base.length, payloadCrc32: baseCrc, contentCrc32: baseCrc,
+  };
+  const spans = new Map<number, { offset: number; oldLen: number; oldData: Buffer }>();
+  const rand = makeRng(0x0ddba11);
+  let cursor = rootContent;
+  for (let vid = 2; vid <= 1 + RE_UPLOAD_DERIVED_COUNT; vid += 1) {
+    const oldLen = 1 + Math.floor(rand() % 4096); // 1..4096 bytes, equal length
+    const offset = Math.floor(rand() % (cursor.size - oldLen));
+    const oldData = cursor.slice(offset, offset + oldLen);
+    spans.set(vid, { offset, oldLen, oldData });
+    // Replace the span with equal-length fresh bytes, so each of the 12 derived
+    // versions is a genuine equal-length replacement of its parent.
+    const newData = Buffer.alloc(oldLen);
+    fillRandom(newData, (0x5000 + vid) >>> 0);
+    const ops = [replaceOp(offset, oldLen, newData)];
+    cursor = forkSegments(cursor).applyOps(ops);
+  }
+  return { base, rootContent, archiveHeader, fullHeader, spans };
+}
+
+/**
+ * Build one pass over v1..v13. `replacementFor(vid)` supplies the replacement
+ * bytes for that version's span; `corruptTrailerFor` lists version ids whose
+ * frame trailer should be zeroed (still self-consistent elsewhere). Returns
+ * the wire chunks and appends readable expectations for the versions that
+ * verify in this pass.
+ */
+function reuploadChunks(
+  b: ReuploadBase,
+  opts: {
+    replacementFor: (vid: number) => Buffer;
+    corruptTrailerFor?: Set<number>;
+    blockedParentFor?: number;
+    appendDescendants?: number;
+  },
+  contentByVersion: Map<number, SegmentedContent>,
+  expectations: VersionExpectation[],
+): Buffer[] {
+  const chunks: Buffer[] = [b.archiveHeader];
+  chunks.push(...standardRecordChunks({ header: b.fullHeader, payload: b.base }));
+  contentByVersion.set(1, b.rootContent);
+  expectations.push({
+    versionId: 1, parentId: 0, recordType: 1, status: 'readable',
+    restoredSize: b.base.length, contentCrc: b.fullHeader.contentCrc32,
+  });
+  for (let vid = 2; vid <= 1 + RE_UPLOAD_DERIVED_COUNT; vid += 1) {
+    const parentId = reUploadParentFor(vid);
+    const parentContent = contentByVersion.get(parentId)!;
+    const span = b.spans.get(vid)!;
+    const ops = [replaceOp(span.offset, span.oldLen, opts.replacementFor(vid))];
+    const dp = deltaPayload(ops);
+    const restored = forkSegments(parentContent).applyOps(ops);
+    const header: RecordHeaderFields = {
+      recordType: 2, versionId: vid, parentId, restoredSize: restored.size,
+      codec: CODEC_DEFLATE_RAW, payloadLength: dp.payload.length,
+      payloadCrc32: crc32(dp.payload) >>> 0, contentCrc32: restored.crc32() >>> 0,
+    };
+    const parts = recordFrameChunks(header, dp.payload);
+    if (opts.blockedParentFor === vid) {
+      // Structurally valid delta whose parent instance is unreadable: the
+      // service records this branch as blocked (never readable) and pins the
+      // parent's damaged instance.
+      chunks.push(parts.prefix, parts.header, parts.payload, parts.trailer);
+      expectations.push({
+        versionId: vid, parentId, recordType: 2, status: 'blocked',
+        reason: 'PARENT_UNREADABLE', restoredSize: restored.size,
+      });
+      continue;
+    }
+    if (opts.corruptTrailerFor?.has(vid)) {
+      chunks.push(parts.prefix, parts.header, parts.payload, Buffer.alloc(4));
+      expectations.push({
+        versionId: vid, parentId, recordType: 2, status: 'corrupt',
+        reason: 'TRAILER_CRC_MISMATCH', restoredSize: restored.size,
+      });
+      continue; // a corrupt parent cannot seed readable descendants
+    }
+    chunks.push(parts.prefix, parts.header, parts.payload, parts.trailer);
+    contentByVersion.set(vid, restored);
+    expectations.push({
+      versionId: vid, parentId, recordType: 2, status: 'readable',
+      restoredSize: restored.size, contentCrc: header.contentCrc32,
+    });
+  }
+  return chunks;
+}
+
+/** Append `count` fresh readable descendants starting at `startId`. */
+function appendReuploadDescendants(
+  contentByVersion: Map<number, SegmentedContent>,
+  expectations: VersionExpectation[],
+  startId: number,
+  count: number,
+): Buffer[] {
+  const chunks: Buffer[] = [];
+  const rand = makeRng(0xabcdef01 + startId);
+  for (let i = 0; i < count; i += 1) {
+    const vid = startId + i;
+    const parentId = vid - 1;
+    // The parent may be unreadable (e.g. a pass whose v13 frame was damaged).
+    // A structurally valid delta against an unreadable parent is still
+    // buildable: the service classifies it as blocked, so pick an arbitrary
+    // valid span over the known root size.
+    const parentContent = contentByVersion.get(parentId);
+    const parentSize = parentContent?.size ?? 0;
+    const oldLen = 1 + Math.floor(rand() % 4096);
+    const offset = parentSize > oldLen ? Math.floor(rand() % (parentSize - oldLen)) : 0;
+    const data = Buffer.alloc(oldLen);
+    fillRandom(data, (0x9000 + vid) >>> 0);
+    const ops = [replaceOp(offset, oldLen, data)];
+    const dp = deltaPayload(ops);
+    const header: RecordHeaderFields = {
+      recordType: 2, versionId: vid, parentId, restoredSize: parentSize,
+      codec: CODEC_DEFLATE_RAW, payloadLength: dp.payload.length,
+      payloadCrc32: crc32(dp.payload) >>> 0, contentCrc32: 0,
+    };
+    if (!parentContent) {
+      // Parent is unreadable in this pass: emit no content CRC oracle and let
+      // the service mark this record blocked.
+      chunks.push(...standardRecordChunks({ header, payload: dp.payload }));
+      expectations.push({
+        versionId: vid, parentId, recordType: 2, status: 'blocked',
+        reason: 'PARENT_UNREADABLE', restoredSize: parentSize,
+      });
+      continue;
+    }
+    const restored = forkSegments(parentContent).applyOps(ops);
+    contentByVersion.set(vid, restored);
+    header.restoredSize = restored.size;
+    header.contentCrc32 = restored.crc32() >>> 0;
+    const parts = recordFrameChunks(header, dp.payload);
+    chunks.push(parts.prefix, parts.header, parts.payload, parts.trailer);
+    expectations.push({
+      versionId: vid, parentId, recordType: 2, status: 'readable',
+      restoredSize: restored.size, contentCrc: header.contentCrc32,
+    });
+  }
+  return chunks;
+}
+
+export interface ReuploadScenario {
+  archiveId: string;
+  /** Pass A (initial): v1..v15 (v13 primary + v14/v15 descendants), readable. */
+  base: BuiltArchive;
+  /** Re-upload 1: same ids, v13 rewritten with fresh same-length bytes. */
+  rewritten: BuiltArchive;
+  /** Re-upload 2: v13 trailer zeroed; v14 re-sent as a valid child -> blocked. */
+  corruptTrailer: BuiltArchive;
+  /** Fresh replacement bytes used for v13 by re-upload 1. */
+  rewrittenV13: { offset: number; oldLen: number; data: Buffer };
+}
+
+export function buildReuploadScenario(archiveId = 'replay-reupload'): ReuploadScenario {
+  const b = buildReuploadBase();
+  const unchanged = (vid: number): Buffer => b.spans.get(vid)!.oldData;
+
+  // Pass A: byte-identical replacements -> every version readable, plus two
+  // appended descendants so a whole branch exists under the v13 instance.
+  const baseContent = new Map<number, SegmentedContent>();
+  const baseExpect: VersionExpectation[] = [];
+  const baseChunks = reuploadChunks(b, { replacementFor: unchanged }, baseContent, baseExpect);
+  baseChunks.push(...appendReuploadDescendants(baseContent, baseExpect, RE_UPLOAD_DESCENDANT_ID, 2));
+
+  // Re-upload 1: v13 gets brand-new equal-length bytes; descendants are NOT
+  // re-sent, so they must remain pinned to pass A's v13 instance.
+  const span13 = b.spans.get(RE_UPLOAD_PRIMARY_ID)!;
+  const newV13 = Buffer.alloc(span13.oldLen);
+  fillRandom(newV13, 0xfeedface);
+  const rewrite = (vid: number): Buffer => (vid === RE_UPLOAD_PRIMARY_ID ? newV13 : unchanged(vid));
+  const rewrittenContent = new Map<number, SegmentedContent>();
+  const rewrittenExpect: VersionExpectation[] = [];
+  const rewrittenChunks = reuploadChunks(b, { replacementFor: rewrite }, rewrittenContent, rewrittenExpect);
+
+  // Re-upload 2: v13's frame trailer is zeroed (the upload reports those key
+  // results); v14 is re-sent as a structurally valid child, so it becomes
+  // blocked and pins the *corrupt* v13 instance and reason for good.
+  const corruptContent = new Map<number, SegmentedContent>();
+  const corruptExpect: VersionExpectation[] = [];
+  const corruptChunks = reuploadChunks(
+    b,
+    { replacementFor: rewrite, corruptTrailerFor: new Set([RE_UPLOAD_PRIMARY_ID]) },
+    corruptContent,
+    corruptExpect,
+  );
+  corruptChunks.push(...appendReuploadDescendants(corruptContent, corruptExpect, RE_UPLOAD_DESCENDANT_ID, 1));
+
+  return {
+    archiveId,
+    base: { archiveId, label: 'reupload base', chunks: baseChunks, expectations: baseExpect, contentByVersion: baseContent },
+    rewritten: { archiveId, label: 'reupload rewritten', chunks: rewrittenChunks, expectations: rewrittenExpect, contentByVersion: rewrittenContent },
+    corruptTrailer: { archiveId, label: 'reupload corrupt-trailer', chunks: corruptChunks, expectations: corruptExpect, contentByVersion: corruptContent },
+    rewrittenV13: { offset: span13.offset, oldLen: span13.oldLen, data: newV13 },
+  };
 }

@@ -3,22 +3,30 @@
  *
  *   <dataDir>/archives/<archiveId>/
  *     archive.json                 archive-level metadata
- *     versions/<versionId>.json    per-version status + verification result
- *     blobs/<versionId>.bin        verified framed payload (codec bytes)
+ *     versions/<versionId>.json    CURRENT instance of that version id
+ *     instances/<instanceId>.json  immutable verified record instances
+ *     blobs/<sha256>.bin           content-addressed verified framed payloads
  *     tmp/                         temporary files (always cleaned)
  *
  * Version JSON files are published with temp-file + rename so a reader never
- * observes a half-written record. All state is plain files; a service restart
- * simply re-reads them.
+ * observes a half-written record. Instance files are immutable once written:
+ * re-uploading a version id creates a new instance and repoints the version,
+ * but any branch that pinned the old instance (via parentInstanceId) keeps
+ * reading exactly the bytes it was verified against. Blobs are addressed by
+ * the payload's SHA-256, so re-uploading identical payloads stores no extra
+ * bytes. All state is plain files; a service restart simply re-reads them.
  */
 import fs from 'node:fs/promises';
 import fssync from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import type { RecordStatus, ReasonCode } from './format';
 
 export interface BlockedBy {
   versionId: number;
   reason: ReasonCode | string;
+  /** Immutable instance of the unreadable parent observed when this branch was created. */
+  instanceId?: string;
 }
 
 export interface VersionMeta {
@@ -32,6 +40,15 @@ export interface VersionMeta {
   payloadCrc32: number;
   contentCrc32: number;
   status: RecordStatus;
+  /**
+   * Identity of THIS verified record instance. Uploading the same versionId
+   * again creates a new instance; children remember which instance they were
+   * verified against so a re-upload can never change what an existing branch
+   * derives from.
+   */
+  instanceId?: string;
+  /** For DELTA versions: instanceId of the parent instance used at verification. */
+  parentInstanceId?: string;
   /** Machine-readable failure code when status !== 'readable'. */
   reason?: ReasonCode | string;
   /** Human-readable detail. */
@@ -39,11 +56,23 @@ export interface VersionMeta {
   /** For status 'blocked': the nearest unreadable ancestor. */
   blockedBy?: BlockedBy;
   opsCount?: number;
+  /** Content address (SHA-256 hex) of the verified payload in blobs/. */
+  blobId?: string;
   /** Relative blob path inside the archive dir when readable. */
   blob?: string;
   createdAt: number;
   /** Wall-clock milliseconds spent verifying this record. */
   verifyMs?: number;
+}
+
+/** Fresh immutable instance identity for one verified record. */
+export function newInstanceId(versionId: number): string {
+  return `v${versionId}-${crypto.randomBytes(10).toString('hex')}`;
+}
+
+/** Content address for a payload (SHA-256 hex). */
+export function blobIdForPayload(payload: Buffer): string {
+  return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
 export interface ArchiveMeta {
@@ -101,6 +130,10 @@ export class Store {
     return path.join(this.archiveDir(archiveId), 'versions');
   }
 
+  private instancesDir(archiveId: string): string {
+    return path.join(this.archiveDir(archiveId), 'instances');
+  }
+
   private blobsDir(archiveId: string): string {
     return path.join(this.archiveDir(archiveId), 'blobs');
   }
@@ -117,12 +150,18 @@ export class Store {
     return path.join(this.versionsDir(archiveId), `${versionId}${JSON_SUFFIX}`);
   }
 
-  blobPath(archiveId: string, versionId: number): string {
-    return path.join(this.blobsDir(archiveId), `${versionId}.bin`);
+  instanceMetaPath(archiveId: string, instanceId: string): string {
+    return path.join(this.instancesDir(archiveId), `${instanceId}${JSON_SUFFIX}`);
+  }
+
+  /** Blob names are the SHA-256 of the stored payload (content address). */
+  blobPath(archiveId: string, blobId: string): string {
+    return path.join(this.blobsDir(archiveId), `${blobId}.bin`);
   }
 
   async ensureLayout(archiveId: string): Promise<void> {
     await fs.mkdir(this.versionsDir(archiveId), { recursive: true });
+    await fs.mkdir(this.instancesDir(archiveId), { recursive: true });
     await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
     await fs.mkdir(this.tmpDir(archiveId), { recursive: true });
   }
@@ -168,6 +207,7 @@ export class Store {
     return entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
   }
 
+  /** Current (latest verified) instance of each version id, ascending. */
   async listVersionMetas(archiveId: string): Promise<VersionMeta[]> {
     const dir = this.versionsDir(archiveId);
     let names: string[];
@@ -206,32 +246,78 @@ export class Store {
     await this.atomicWriteJson(this.versionMetaPath(meta.archiveId, meta.versionId), meta);
   }
 
-  /** Persist a verified payload blob atomically. */
-  async writeBlob(archiveId: string, versionId: number, payload: Buffer): Promise<string> {
+  /** Immutable instance record. Never overwritten once written. */
+  async getInstanceMeta(archiveId: string, instanceId: string): Promise<VersionMeta | null> {
+    try {
+      const raw = await fs.readFile(this.instanceMetaPath(archiveId, instanceId), 'utf8');
+      return JSON.parse(raw) as VersionMeta;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw err;
+    }
+  }
+
+  /**
+   * Publish an immutable instance. If the same instanceId already exists its
+   * stored bytes win: a re-upload can never rewrite history.
+   */
+  async putInstanceMeta(meta: VersionMeta): Promise<VersionMeta> {
+    if (!meta.instanceId) throw new Error('putInstanceMeta requires an instanceId');
+    await fs.mkdir(this.instancesDir(meta.archiveId), { recursive: true });
+    const existing = await this.getInstanceMeta(meta.archiveId, meta.instanceId);
+    if (existing) return existing;
+    await this.atomicWriteJson(this.instanceMetaPath(meta.archiveId, meta.instanceId), meta);
+    return meta;
+  }
+
+  /** True when a blob content address is already stored in this archive. */
+  async hasBlob(archiveId: string, blobId: string): Promise<boolean> {
+    try {
+      await fs.stat(this.blobPath(archiveId, blobId));
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+  }
+
+  /** Persist a verified payload blob atomically under its content address. */
+  async writeBlob(archiveId: string, blobId: string, payload: Buffer): Promise<string> {
     await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
-    const finalPath = this.blobPath(archiveId, versionId);
-    const tmpPath = path.join(this.tmpDir(archiveId), `v${versionId}.${process.pid}.${Date.now()}.tmp`);
-    await fs.writeFile(tmpPath, payload);
-    await fs.rename(tmpPath, finalPath);
-    this.blobCache.set(this.cacheKey(archiveId, versionId), { buf: payload, size: payload.length });
-    this.cachedBytes += payload.length;
-    this.evictCache();
+    const finalPath = this.blobPath(archiveId, blobId);
+    const key = this.cacheKey(archiveId, blobId);
+    const already = await this.hasBlob(archiveId, blobId);
+    if (!already) {
+      const tmpPath = path.join(this.tmpDir(archiveId), `b${blobId.slice(0, 16)}.${process.pid}.${Date.now()}.tmp`);
+      await fs.writeFile(tmpPath, payload);
+      await fs.rename(tmpPath, finalPath);
+    }
+    if (!this.blobCache.has(key)) {
+      this.blobCache.set(key, { buf: payload, size: payload.length });
+      this.cachedBytes += payload.length;
+      this.evictCache();
+    }
     return path.relative(this.archiveDir(archiveId), finalPath);
   }
 
-  async readBlob(archiveId: string, versionId: number): Promise<Buffer> {
-    const key = this.cacheKey(archiveId, versionId);
+  async readBlob(archiveId: string, blobId: string): Promise<Buffer> {
+    const key = this.cacheKey(archiveId, blobId);
     const cached = this.blobCache.get(key);
     if (cached) return cached.buf;
-    const buf = await fs.readFile(this.blobPath(archiveId, versionId));
+    const buf = await fs.readFile(this.blobPath(archiveId, blobId));
     this.blobCache.set(key, { buf, size: buf.length });
     this.cachedBytes += buf.length;
     this.evictCache();
     return buf;
   }
 
-  private cacheKey(archiveId: string, versionId: number): string {
-    return `${archiveId}\u0000${versionId}`;
+  /** Read a pre-instance blob referenced by a stored relative path. */
+  async readLegacyBlob(archiveId: string, relPath: string): Promise<Buffer> {
+    return fs.readFile(path.join(this.archiveDir(archiveId), relPath));
+  }
+
+  private cacheKey(archiveId: string, blobId: string): string {
+    return `${archiveId}\u0000${blobId}`;
   }
 
   private evictCache(): void {

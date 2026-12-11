@@ -36,7 +36,7 @@ LAB_ARCHIVE_READY {"port":8787,"host":"127.0.0.1","dataDir":"/workspace/data"}
   - `POST /api/v1/archives/:archiveId/archive`
   - `PUT /api/v1/archives/:archiveId`（RESTful 裸路径，体同为归档流）
   - `POST /api/v1/archives?id=<archiveId>` 或请求头 `X-Archive-Id: <archiveId>`
-- 上传是“一次归档流 = 一次摄取会话”；同一 `archiveId` 重复上传会在同一归档目录下按 `versionId` 覆盖对应版本状态（会话开始时会载入磁盘上已有版本作为父引用视图）。
+- 上传是“一次归档流 = 一次摄取会话”；同一 `archiveId` 重复上传时，按 `versionId` 让该编号指向本次验帧得到的**新实例**（本次报告逐条反映本次结果）。**已有分支不受影响**：每个已提交版本是一个不可变 `instance`，派生版本记录其创建时的 `parentInstanceId`，读取时按实例解析——因此同名补传后，旧分支仍返回当初验过的字节与 ETag，已 `blocked` 的分支仍保留当时的损坏原因（见第 5 节）。
 
 ### 响应
 
@@ -104,8 +104,8 @@ curl -X PUT --data-binary @/tmp/good.labarc \
 统计服务为该归档保留的**所有文件逻辑长度之和**（`stat.size`，即表观字节数，非磁盘块占用）：
 
 ```json
-{ "archiveId": "replay-good", "logicalBytes": 268971094, "logicalMebibytes": 256.511,
-  "fileCount": 51, "files": [ { "path": "blobs/1.bin", "size": 268435456 }, ... ] }
+{ "archiveId": "replay-good", "logicalBytes": 268991007, "logicalMebibytes": 256.531,
+  "fileCount": 76, "files": [ { "path": "blobs/64333548783170ab....bin", "size": 268435456 }, ... ] }
 ```
 
 ### `DELETE /api/v1/archives/:archiveId`
@@ -182,8 +182,12 @@ curl -sS 'http://127.0.0.1:8787/api/v1/archives/demo-good/versions/3/content?sta
 ## 5. 并发、暂停与重启语义
 
 - 单进程异步服务：上传解析在 `await` 读帧/写文件时让出事件循环，期间的查询请求正常处理。重放命令中的“暂停测试”在 v1 帧完成后挂起上传连接，断言 v1 立即可查、v2 返回 404，恢复后 v2 可读且 CRC 正确。
-- 每个版本的 JSON 元数据经“临时文件 + rename”原子发布；blob 同样先写 `tmp/` 再 rename。读者要么看到旧状态，要么看到完整新状态。
-- 连接中途断开：摄取中止，已提交版本保留；服务不依赖内存状态，所有可读内容与不可读原因都在 `<DATA_DIR>/archives/<id>/` 下。重启进程（或换机器拷贝数据目录）后接口行为一致——重放命令会 kill 并重启真实服务子进程后再次校验。
+- 每个版本的**当前**指针（`versions/<vid>.json`）与不可变实例记录（`instances/<instanceId>.json`）均经“临时文件 + rename”原子发布；blob 按内容地址（`blobs/<sha256>.bin`）先写 `tmp/` 再 rename，相同载荷只存一份。读者要么看到旧状态，要么看到完整新状态。
+- **同名补传与分支锁定**：一次上传中某条记录验帧通过后即成为该编号的**新实例**；版本指针随之指向它，但历史上派生自旧实例的分支通过各自的 `parentInstanceId` 继续从旧实例还原。效果：
+  - 旧分支读取**原字节**并使用**原 ETag**（ETag 取自所读实例的 `contentCrc32`），不会出现“同一 ETag 下读到不同内容”；
+  - 某分支创建那一刻父版本不可读（`blocked`），其 `blockedBy` 记录当次父实例与原因；之后即使父编号被补传为可读，该分支仍返回当时的损坏原因；
+  - 补传编号自身的上传报告只反映**本次**验帧结果（例如尾校验损坏即本次 `corrupt/TRAILER_CRC_MISMATCH`），与旧分支的历史读取互不影响。
+- 连接中途断开：摄取中止，已提交版本保留；服务不依赖内存状态，所有可读内容与不可读原因都在 `<DATA_DIR>/archives/<id>/` 下。重启进程（或换机器拷贝数据目录）后接口行为一致——重放命令会 kill 并重启真实服务子进程后再次校验，包括上述补传锁定语义。
 - 服务内置 blob LRU 缓存（默认上限 512 MiB，可经构造参数调整），仅为读加速；删除归档时同步驱逐。
 
 ## 6. 错误信封

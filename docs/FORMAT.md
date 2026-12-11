@@ -113,18 +113,20 @@ u32 opCount
 - 父版本为 `corrupt` 时，其子 DELTA 标记 `blocked`，与版本自身损坏明确区分；父链继续向上的 `blocked` 会把根因传递到最初的 `corrupt` 版本。
 - 上传在最后一条记录中途断开：此前已提交的 readable/corrupt 版本均保留；能识别 versionId 的半截记录记为 `corrupt/RECORD_TRUNCATED`，否则计入上传报告的 `malformed`。
 - 所有状态写入服务数据目录的 JSON 文件，重启后依然可查询。
+- **同名补传**：同一 `versionId` 再次上传会生成新的不可变实例并更新版本指针；此前从旧实例派生（`parentInstanceId` 指向旧实例）的分支保持原字节与原 ETag。若补传的父编号本次损坏，则本次报告显示其损坏原因，而从旧实例派生的分支仍按当初结果服务。
 
 ## 6. 存储布局（服务端实现约定）
 
 ```
 <DATA_DIR>/archives/<archiveId>/
   archive.json                 归档元数据与最近一次上传报告
-  versions/<versionId>.json    每版本状态/校验结果/失败原因（临时文件+rename 原子发布）
-  blobs/<versionId>.bin        仅 readable 版本保留“已验证的帧 payload”（即 codec 字节）
+  versions/<versionId>.json    该编号当前指向的实例（临时文件+rename 原子发布）
+  instances/<instanceId>.json  不可变的单次验帧实例记录（状态/校验/失败原因/父实例）
+  blobs/<sha256>.bin           内容寻址的已验证帧 payload（仅 readable 版本；相同载荷只存一份）
   tmp/                         临时文件（摄取开始时清理）
 ```
 
-读取时：FULL 解压 blob 得到根内容；DELTA 解压 ops 并沿父链逐段应用。服务**不保留原始上传归档文件**，只保留上述可重建状态；因此原始归档不在手边、服务重启后，仍可查询全部保留版本的内容与不可读状态。
+读取时：FULL 解压 blob 得到根内容；DELTA 解压 ops 并沿父链逐段应用。父链解析按**实例**进行：每个派生实例记录其创建时的 `parentInstanceId`，因此同名补传只会让 `versions/<vid>.json` 指向新实例，而不会改变旧分支从哪个父实例还原。服务**不保留原始上传归档文件**，只保留上述可重建状态；因此原始归档不在手边、服务重启后，仍可查询全部保留版本的内容与不可读状态。
 
 ## 7. 参考生成器
 

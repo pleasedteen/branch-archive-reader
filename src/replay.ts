@@ -30,8 +30,11 @@ import {
   buildCorruptArchive,
   buildGoodArchive,
   buildPauseArchive,
+  buildReuploadScenario,
   buildTruncatedTailArchive,
   randomBuffer,
+  RE_UPLOAD_PRIMARY_ID,
+  RE_UPLOAD_DESCENDANT_ID,
   type BuiltArchive,
 } from './builder';
 import { writeArchiveHeader, recordFrameChunks, encodeRecordHeader, type RecordHeaderFields } from './format';
@@ -157,6 +160,24 @@ async function downloadCrc(port: number, urlPath: string): Promise<{ status: num
       let length = 0;
       res.on('data', (c: Buffer) => { hasher.update(c); length += c.length; });
       res.on('end', () => resolve({ status: res.statusCode ?? 0, crc: hasher.digest() >>> 0, length, headers: res.headers }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+  });
+}
+
+async function downloadEtag(port: number, urlPath: string): Promise<{ status: number; etag?: string; crc: number; length: number }> {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path: urlPath }, (res) => {
+      const hasher = new Crc32Hasher();
+      let length = 0;
+      res.on('data', (c: Buffer) => { hasher.update(c); length += c.length; });
+      res.on('end', () => resolve({
+        status: res.statusCode ?? 0,
+        etag: res.headers.etag,
+        crc: hasher.digest() >>> 0,
+        length,
+      }));
       res.on('error', reject);
     });
     req.on('error', reject);
@@ -375,6 +396,9 @@ async function main(): Promise<number> {
   const corrupt: BuiltArchive = buildCorruptArchive();
   const trunc: BuiltArchive = buildTruncatedTailArchive();
   const pause: BuiltArchive = buildPauseArchive();
+  // Captured during the re-upload phase so the restart phase can assert that
+  // instance pinning survived process restart.
+  let reruploadGrandchildCrc = 0;
   log(`archives built: good chunks=${good.chunks.length}, corrupt chunks=${corrupt.chunks.length}, trunc chunks=${trunc.chunks.length}`);
 
   try {
@@ -443,9 +467,9 @@ async function main(): Promise<number> {
       for (const f of st.files.slice(0, 6)) log(`  ${f.size}  ${f.path}`);
       check(st.logicalBytes <= STORAGE_LIMIT_BYTES,
         `logical size ${(st.logicalBytes / 1024 / 1024).toFixed(2)} MiB <= 384 MiB`, st.logicalBytes);
-      const baseBlob = st.files.find((f: any) => f.path === 'blobs/1.bin');
-      check(!!baseBlob && baseBlob.size === 256 * 1024 * 1024, 'v1 blob is exactly the 256 MiB full snapshot (no full-copy-per-version)', baseBlob);
-      const deltaBytes = st.files.filter((f: any) => f.path.startsWith('blobs/') && f.path !== 'blobs/1.bin').reduce((a: number, f: any) => a + f.size, 0);
+      const baseBlob = st.files.find((f: any) => f.path.startsWith('blobs/') && f.size === 256 * 1024 * 1024);
+      check(!!baseBlob, 'v1 blob is exactly the 256 MiB full snapshot (no full-copy-per-version)', baseBlob);
+      const deltaBytes = st.files.filter((f: any) => f.path.startsWith('blobs/') && f !== baseBlob).reduce((a: number, f: any) => a + f.size, 0);
       check(deltaBytes < 8 * 1024 * 1024, `24 delta blobs total ${(deltaBytes / 1024).toFixed(1)} KiB (small incremental storage)`, deltaBytes);
     });
 
@@ -538,7 +562,83 @@ async function main(): Promise<number> {
       await pauseAndResume(port, pause);
     });
 
-    // ---- Phase 6: restart persistence --------------------------------------
+    // ---- Phase 6: re-upload a derived id twice, prove branch pinning -------
+    await phase('re-upload a derived id twice: instance pinning + storage bound', async () => {
+      const sc = buildReuploadScenario();
+      const id = sc.archiveId;
+      const contentPath = (vid: number): string => `/api/v1/archives/${id}/versions/${vid}/content`;
+      const limit = 80 * 1024 * 1024;
+      const base13 = sc.base.expectations.find((e) => e.versionId === RE_UPLOAD_PRIMARY_ID)!;
+      const baseDesc = sc.base.expectations.find((e) => e.versionId === RE_UPLOAD_DESCENDANT_ID)!;
+
+      const checkStorage = async (label: string): Promise<void> => {
+        const st = await getJson(port, `/api/v1/archives/${id}/storage`);
+        const mib = (st?.logicalBytes ?? 0) / 1024 / 1024;
+        check(!!st && st.logicalBytes <= limit,
+          `${label}: retained logical size ${mib.toFixed(2)} MiB <= 80 MiB`, st?.logicalBytes);
+        const roots = (st?.files ?? []).filter((f: any) => f.path.startsWith('blobs/') && f.size > 32 * 1024 * 1024);
+        check(roots.length === 1, `${label}: exactly one 64 MiB payload blob (no per-upload copy)`, roots.length);
+      };
+
+      // Initial upload: 15 versions readable, remember the oracle bytes/ETag.
+      const up0 = await uploadChunks(port, id, sc.base.chunks);
+      check(up0.status === 200 && up0.report?.summary?.readable === sc.base.expectations.length,
+        `re-upload initial: ${sc.base.expectations.length} versions readable`, up0.report?.summary);
+      const oracle13 = await downloadEtag(port, contentPath(RE_UPLOAD_PRIMARY_ID));
+      const oracleDesc = await downloadEtag(port, contentPath(RE_UPLOAD_DESCENDANT_ID));
+      check(oracle13.status === 200 && oracle13.crc === (base13.contentCrc! >>> 0) && oracle13.length === 64 * 1024 * 1024,
+        're-upload initial: primary derived version restores the full 64 MiB oracle', oracle13);
+      check(oracleDesc.status === 200 && oracleDesc.crc === (baseDesc.contentCrc! >>> 0),
+        're-upload initial: descendant branch restores its oracle', oracleDesc);
+      reruploadGrandchildCrc = sc.base.expectations.find((e) => e.versionId === 15)!.contentCrc! >>> 0;
+      await checkStorage('re-upload initial');
+
+      // Re-upload 1: SAME ids, primary payload rewritten.
+      const up1 = await uploadChunks(port, id, sc.rewritten.chunks);
+      check(up1.status === 200 && up1.report?.summary?.readable === sc.rewritten.expectations.length,
+        're-upload 1: rewritten archive ingests cleanly', up1.report?.summary);
+      const new13Expected = sc.rewritten.expectations.find((e) => e.versionId === RE_UPLOAD_PRIMARY_ID)!.contentCrc! >>> 0;
+      const now13 = await downloadEtag(port, contentPath(RE_UPLOAD_PRIMARY_ID));
+      check(now13.crc === new13Expected && now13.etag !== oracle13.etag,
+        're-upload 1: primary version now serves the new bytes under a new ETag',
+        { want: new13Expected.toString(16), got: now13.crc.toString(16) });
+      // The original descendant must keep its ORIGINAL bytes/ETag under the
+      // original ETag even though its parent id now points at rewritten bytes.
+      const descAfter1 = await downloadEtag(port, contentPath(RE_UPLOAD_DESCENDANT_ID));
+      check(descAfter1.crc === (baseDesc.contentCrc! >>> 0) && descAfter1.etag === oracleDesc.etag,
+        're-upload 1: existing branch keeps its original bytes and ETag', descAfter1.etag);
+      const descMeta1 = await getJson(port, `/api/v1/archives/${id}/versions/${RE_UPLOAD_DESCENDANT_ID}`);
+      check(descMeta1?.version?.contentCrc32 === (baseDesc.contentCrc! >>> 0),
+        're-upload 1: existing branch metadata still names the original CRC');
+      await checkStorage('re-upload 1');
+
+      // Re-upload 2: primary frame trailer corrupted -> the upload REPORT says
+      // this attempt's tail checksum failed; the re-sent descendant is blocked.
+      const up2 = await uploadChunks(port, id, sc.corruptTrailer.chunks);
+      const rec2 = (up2.report?.records ?? []).find((r: any) => r.versionId === RE_UPLOAD_PRIMARY_ID);
+      check(up2.status === 200 && rec2?.status === 'corrupt' && rec2?.reason === 'TRAILER_CRC_MISMATCH',
+        're-upload 2: upload report shows THIS attempt failed the tail checksum', rec2);
+      const cDesc = (up2.report?.records ?? []).find((r: any) => r.versionId === RE_UPLOAD_DESCENDANT_ID);
+      check(cDesc?.status === 'blocked' && cDesc?.blockedBy?.versionId === RE_UPLOAD_PRIMARY_ID,
+        're-upload 2: re-sent descendant becomes blocked by the corrupt result', cDesc);
+      // The untouched grandchild v15 descends from the ORIGINAL v14 instance,
+      // so damage to the v13/v14 ids cannot leak into it.
+      const base15 = sc.base.expectations.find((e) => e.versionId === 15)!;
+      const descAfter2 = await downloadEtag(port, contentPath(15));
+      check(descAfter2.status === 200 && descAfter2.crc === (base15.contentCrc! >>> 0),
+        're-upload 2: untouched grandchild still serves its original bytes', descAfter2);
+      // The blocked branch keeps the damage reason recorded for it, not the
+      // now-different state of its parent id.
+      const blocked14 = await httpRequest(port, 'GET', contentPath(RE_UPLOAD_DESCENDANT_ID));
+      const b14 = JSON.parse(blocked14.body.toString('utf8'));
+      check(blocked14.status === 409 && b14.error?.status === 'blocked'
+        && b14.error?.reason === 'PARENT_UNREADABLE' && b14.error?.rootCause?.versionId === RE_UPLOAD_PRIMARY_ID
+        && b14.error?.rootCause?.reason === 'TRAILER_CRC_MISMATCH',
+        're-upload 2: blocked branch keeps the damage reason from when it was created', b14.error);
+      await checkStorage('re-upload 2');
+    });
+
+    // ---- Phase 7: restart persistence --------------------------------------
     await phase('restart service process and re-verify persisted state', async () => {
       await stopServer(server);
       server = null;
@@ -551,9 +651,27 @@ async function main(): Promise<number> {
 
       const list = await getJson(p2, '/api/v1/archives');
       const ids = (list?.archives ?? []).map((a: any) => a.id);
-      for (const id of ['replay-good', 'replay-corrupt', 'replay-trunc', 'replay-abort', 'replay-pause']) {
+      for (const id of ['replay-good', 'replay-corrupt', 'replay-trunc', 'replay-abort', 'replay-pause', 'replay-reupload']) {
         check(ids.includes(id), `archive ${id} still listed after restart (original archive no longer present)`, ids);
       }
+
+      // Re-upload pinning must survive a restart: the last re-upload's result
+      // for the primary id persists (corrupt + tail-checksum reason), the
+      // untouched grandchild keeps its original bytes, and the blocked branch
+      // keeps the reason recorded when it was created.
+      const ru13 = await httpRequest(p2, 'GET', '/api/v1/archives/replay-reupload/versions/13/content');
+      const ru13body = JSON.parse(ru13.body.toString('utf8'));
+      check(ru13.status === 409 && ru13body.error?.status === 'corrupt'
+        && ru13body.error?.reason === 'TRAILER_CRC_MISMATCH',
+        're-upload: primary id keeps the last attempt\'s corrupt result after restart', ru13body.error);
+      const ru15 = await downloadEtag(p2, '/api/v1/archives/replay-reupload/versions/15/content');
+      check(ru15.status === 200 && ru15.crc === reruploadGrandchildCrc,
+        're-upload: untouched grandchild keeps its original bytes after restart', ru15.crc?.toString(16));
+      const ru14 = await httpRequest(p2, 'GET', '/api/v1/archives/replay-reupload/versions/14/content');
+      const ru14body = JSON.parse(ru14.body.toString('utf8'));
+      check(ru14.status === 409 && ru14body.error?.status === 'blocked'
+        && ru14body.error?.rootCause?.reason === 'TRAILER_CRC_MISMATCH',
+        're-upload: blocked branch keeps its corruption reason after restart', ru14body.error);
 
       const goodDetail = await getJson(p2, `/api/v1/archives/replay-good`);
       check(goodDetail?.versions?.length === 25 && goodDetail.versions.every((v: any) => v.status === 'readable'),

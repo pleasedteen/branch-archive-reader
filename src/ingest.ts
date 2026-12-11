@@ -24,7 +24,13 @@ import {
 } from './format';
 import { decodeOps } from './delta';
 import { restoreChain } from './content';
-import type { Store, VersionMeta, IngestSummary } from './store';
+import {
+  blobIdForPayload,
+  newInstanceId,
+  type Store,
+  type VersionMeta,
+  type IngestSummary,
+} from './store';
 
 export interface RecordSummary {
   versionId: number;
@@ -140,13 +146,30 @@ function peekVersionId(body: Buffer): number | undefined {
 interface ProcessContext {
   archiveId: string;
   store: Store;
+  /** versionId -> the instance published by THIS upload session (or previous). */
   committed: Map<number, VersionMeta>;
 }
 
-async function publishMeta(meta: VersionMeta, store: Store): Promise<VersionMeta> {
+/**
+ * Publish an immutable instance record and point the version id at it.
+ * Re-uploading a version id creates a NEW instance; older instances stay on
+ * disk so branches that pinned them keep reading their original bytes.
+ */
+async function publishInstance(meta: VersionMeta, store: Store): Promise<VersionMeta> {
+  if (!meta.instanceId) meta.instanceId = newInstanceId(meta.versionId);
   meta.createdAt = meta.createdAt ?? Date.now();
-  await store.putVersionMeta(meta);
+  const stored = await store.putInstanceMeta(meta);
+  // Keep the caller's object pointing at the (possibly pre-existing) instance
+  // so the session map and report carry the durable identity.
+  meta.instanceId = stored.instanceId;
+  // The version id now points at this attempt's instance. Branches created
+  // earlier pinned their own parentInstanceId, so they are unaffected.
+  await store.putVersionMeta({ ...stored, instanceId: stored.instanceId });
   return meta;
+}
+
+async function publishMeta(meta: VersionMeta, store: Store): Promise<VersionMeta> {
+  return publishInstance(meta, store);
 }
 
 async function markCorrupt(
@@ -277,7 +300,8 @@ async function processRecord(
         { verifyMs: Date.now() - started });
       return { meta };
     }
-    const blob = await ctx.store.writeBlob(ctx.archiveId, header.versionId, payload);
+    const blobId = blobIdForPayload(payload);
+    const blob = await ctx.store.writeBlob(ctx.archiveId, blobId, payload);
     const meta: VersionMeta = {
       archiveId: ctx.archiveId,
       versionId: header.versionId,
@@ -289,6 +313,7 @@ async function processRecord(
       payloadCrc32: header.payloadCrc32,
       contentCrc32: header.contentCrc32,
       status: 'readable',
+      blobId,
       blob,
       createdAt: Date.now(),
       verifyMs: Date.now() - started,
@@ -310,6 +335,9 @@ async function processRecord(
     return { meta };
   }
 
+  // Resolve the exact parent instance this delta derives from. During this
+  // session `committed` holds the freshest instance for the parent; on disk
+  // the version pointer is the current instance.
   const parent = ctx.committed.get(header.parentId) ?? (await ctx.store.getVersionMeta(ctx.archiveId, header.parentId));
   if (!parent) {
     const meta = await markCorrupt(ctx, header, REASON.PARENT_NOT_FOUND,
@@ -332,7 +360,11 @@ async function processRecord(
       status: 'blocked',
       reason: REASON.PARENT_UNREADABLE,
       message: `cannot restore delta because parent version ${parent.versionId} is ${parent.status}${parent.reason ? ` (${parent.reason})` : ''}`,
-      blockedBy: { versionId: parent.versionId, reason: parent.reason ?? parent.status },
+      blockedBy: {
+        versionId: parent.versionId,
+        reason: parent.reason ?? parent.status,
+        instanceId: parent.instanceId,
+      },
       opsCount: ops.length,
       createdAt: Date.now(),
       verifyMs: Date.now() - started,
@@ -371,18 +403,21 @@ async function processRecord(
     return { meta };
   }
 
-  const blob = await ctx.store.writeBlob(ctx.archiveId, header.versionId, payload);
+  const blobId = blobIdForPayload(payload);
+  const blob = await ctx.store.writeBlob(ctx.archiveId, blobId, payload);
   const meta: VersionMeta = {
     archiveId: ctx.archiveId,
     versionId: header.versionId,
     recordType: header.recordType,
     parentId: header.parentId,
+    parentInstanceId: parent.instanceId,
     restoredSize: header.restoredSize,
     codec: header.codec,
     payloadLength: header.payloadLength,
     payloadCrc32: header.payloadCrc32,
     contentCrc32: header.contentCrc32,
     status: 'readable',
+    blobId,
     blob,
     opsCount: ops.length,
     createdAt: Date.now(),
@@ -490,10 +525,14 @@ export async function ingestArchive(input: {
 
     if (bodyResult.eof || bodyResult.buf.length < frameLength) {
       // Outer frame never completed: if its header is present we can still
-      // record the version as corrupt (upload interrupted mid-record).
+      // record the version as corrupt (upload interrupted mid-record). A
+      // version already readable from a previous upload keeps its bytes; the
+      // interruption is reported as malformed instead of overwriting it.
       const partial = bodyResult.buf;
       const vid = peekVersionId(partial);
-      if (vid !== undefined && !committed.has(vid)) {
+      const existing = vid !== undefined ? committed.get(vid) : undefined;
+      const existingReadable = existing?.status === 'readable';
+      if (vid !== undefined && !existingReadable) {
         const h = partial.length >= RECORD_HEADER_SIZE ? safeHeader(partial) : null;
         const meta = await markCorrupt(ctx, h, REASON.RECORD_TRUNCATED,
           `record frame ended mid-stream (${partial.length}/${frameLength} body bytes received)`,

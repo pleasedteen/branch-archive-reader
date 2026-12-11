@@ -393,6 +393,14 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       }
 
       const { meta, content } = restored;
+      // Prefer the ETag of the pinned instance restored for this read, so a
+      // re-upload of the same version id can change the pointer without ever
+      // serving two different bodies under one ETag.
+      let etagCrc = meta.contentCrc32 >>> 0;
+      if (meta.instanceId) {
+        const inst = await store.getInstanceMeta(archiveId, meta.instanceId);
+        if (inst) etagCrc = inst.contentCrc32 >>> 0;
+      }
       const decision = resolveRange(req, url, meta.restoredSize);
       const baseHeaders: Record<string, string> = {
         'Content-Type': 'application/octet-stream',
@@ -401,7 +409,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         'X-Version-Id': String(versionId),
         'X-Restored-Size': String(meta.restoredSize),
         'X-Version-Status': meta.status,
-        ETag: `"labarc-${archiveId}-${versionId}-${(meta.contentCrc32 >>> 0).toString(16)}"`,
+        ETag: `"labarc-${archiveId}-${versionId}-${etagCrc.toString(16)}"`,
         'Cache-Control': 'no-store',
       };
 
