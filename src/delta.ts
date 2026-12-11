@@ -1,5 +1,5 @@
 /**
- * Delta operation stream and a segmented content model.
+ * Delta operation stream handling.
  *
  * Delta payload (after codec decompression) is a sequence of operations:
  *
@@ -15,24 +15,70 @@
  *     bytes data[dataLength]
  *                      INSERT/REPLACE: new bytes; DELETE: dataLength == 0
  *
- * Offsets are evaluated sequentially: a later op sees the buffer produced by
- * the earlier ops of the same delta.
+ * Ingest never materialises a whole ops stream: the decompressed stream is
+ * parsed incrementally and only the ops' *data* bytes are written to a
+ * per-version ops file (headers are validated then dropped). Descriptors
+ * (kind/offset/length + data span in the ops file) are persisted with the
+ * version's metadata so the file-backed content layout can be rebuilt later.
  */
 import { Crc32Hasher } from './crc';
 import { FormatError, REASON } from './format';
+import type { OpDescriptor } from './layout';
+import { OP_INSERT, OP_DELETE, OP_REPLACE } from './layout';
+
 
 export const OPS_VERSION = 1;
-export const OP_INSERT = 1;
-export const OP_DELETE = 2;
-export const OP_REPLACE = 3;
+export { OP_INSERT, OP_DELETE, OP_REPLACE };
 
+/** Upper bound on ops per delta; protects metadata/JSON from pathological input. */
+export const MAX_OPS = 5_000_000;
+
+/** Test/CLI helper: decode from an in-memory ops stream without a sink. */
+export function decodeOpsInMemory(buf: Buffer): OpDescriptor[] {
+  if (buf.length < 8) {
+    throw new FormatError(REASON.DELTA_OPS_MALFORMED, `ops stream too short: ${buf.length}`);
+  }
+  const version = buf.readUInt32LE(0);
+  if (version !== OPS_VERSION) {
+    throw new FormatError(REASON.DELTA_OPS_MALFORMED, `unsupported ops version ${version}`);
+  }
+  const count = buf.readUInt32LE(4);
+  const ops: OpDescriptor[] = [];
+  let pos = 8;
+  let dataOffset = 0;
+  for (let i = 0; i < count; i += 1) {
+    if (pos + 21 > buf.length) throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i} header truncated`);
+    const kind = buf.readUInt8(pos);
+    const offset = Number(buf.readBigUInt64LE(pos + 1));
+    const dataLength = buf.readUInt32LE(pos + 9);
+    const length = Number(buf.readBigUInt64LE(pos + 13));
+    pos += 21;
+    if (kind !== OP_INSERT && kind !== OP_DELETE && kind !== OP_REPLACE) {
+      throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: unknown kind ${kind}`);
+    }
+    if (dataLength > buf.length - pos) throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: data truncated`);
+    if (kind === OP_DELETE && dataLength !== 0) throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: DELETE must carry no data`);
+    if (kind === OP_INSERT && length !== 0) throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: INSERT length must be 0`);
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
+      throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: bad offset/length`);
+    }
+    ops.push({ kind, offset, length, dataOffset, dataLength });
+    dataOffset += dataLength;
+    pos += dataLength;
+  }
+  if (pos !== buf.length) throw new FormatError(REASON.DELTA_OPS_MALFORMED, `trailing ${buf.length - pos} bytes after ops`);
+  return ops;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory ops model (archive building and the replay-side oracle).
+// ---------------------------------------------------------------------------
+
+/** One op with its data held in memory (builder / oracle side). */
 export interface Op {
   kind: number;
-  /** Offset in the current buffer before applying this op. */
   offset: number;
-  /** Bytes removed for DELETE/REPLACE (0 for INSERT). */
   length: number;
-  /** New bytes for INSERT/REPLACE (empty for DELETE). */
   data: Buffer;
 }
 
@@ -62,69 +108,19 @@ export function encodeOps(ops: Op[]): Buffer {
   return Buffer.concat(parts);
 }
 
-export function decodeOps(buf: Buffer): Op[] {
-  if (buf.length < 8) {
-    throw new FormatError(REASON.DELTA_OPS_MALFORMED, `ops stream too short: ${buf.length}`);
-  }
-  const version = buf.readUInt32LE(0);
-  if (version !== OPS_VERSION) {
-    throw new FormatError(REASON.DELTA_OPS_MALFORMED, `unsupported ops version ${version}`);
-  }
-  const count = buf.readUInt32LE(4);
-  const ops: Op[] = [];
-  let pos = 8;
-  for (let i = 0; i < count; i += 1) {
-    if (pos + 21 > buf.length) {
-      throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i} header truncated`);
-    }
-    const kind = buf.readUInt8(pos);
-    const offset = Number(buf.readBigUInt64LE(pos + 1));
-    const dataLength = buf.readUInt32LE(pos + 9);
-    const length = Number(buf.readBigUInt64LE(pos + 13));
-    pos += 21;
-    if (kind !== OP_INSERT && kind !== OP_DELETE && kind !== OP_REPLACE) {
-      throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: unknown kind ${kind}`);
-    }
-    if (dataLength > buf.length - pos) {
-      throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: data truncated`);
-    }
-    const data = buf.subarray(pos, pos + dataLength);
-    pos += dataLength;
-    if (kind === OP_DELETE && dataLength !== 0) {
-      throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: DELETE must carry no data`);
-    }
-    if (kind === OP_INSERT && length !== 0) {
-      throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: INSERT length must be 0`);
-    }
-    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) {
-      throw new FormatError(REASON.DELTA_OPS_MALFORMED, `op ${i}: bad offset/length`);
-    }
-    ops.push({ kind, offset, length, data: Buffer.from(data) });
-  }
-  if (pos !== buf.length) {
-    throw new FormatError(REASON.DELTA_OPS_MALFORMED, `trailing ${buf.length - pos} bytes after ops`);
-  }
-  return ops;
-}
-
-export interface Segment {
-  /** Backing buffer (may be shared). */
+interface MemSegment {
   buf: Buffer;
-  /** Start offset within buf. */
   start: number;
-  /** View length. */
   len: number;
 }
 
-export interface RangeSpan {
-  segmentIndex: number;
-  /** Start offset inside the segment view (0-based within segment). */
-  localStart: number;
-  length: number;
-}
-
+/**
+ * In-memory segmented content used by builders and the replay oracle. Segments
+ * may share a backing buffer, so forking a 256 MiB root for a small edit does
+ * not copy the root.
+ */
 export class SegmentedContent {
-  segments: Segment[] = [];
+  segments: MemSegment[] = [];
   size = 0;
 
   static fromBuffer(buf: Buffer): SegmentedContent {
@@ -134,19 +130,25 @@ export class SegmentedContent {
     return c;
   }
 
+  fork(): SegmentedContent {
+    const child = new SegmentedContent();
+    child.segments = this.segments.slice();
+    child.size = this.size;
+    return child;
+  }
+
   private boundaryIndex(offset: number): number {
     if (offset <= 0) return 0;
     let acc = 0;
     for (let i = 0; i < this.segments.length; i += 1) {
       const len = this.segments[i].len;
-      if (offset < acc + len) return i; // inside segment i
-      if (offset === acc + len) return i + 1; // exact boundary after i
+      if (offset < acc + len) return i;
+      if (offset === acc + len) return i + 1;
       acc += len;
     }
     return this.segments.length;
   }
 
-  /** Split the segment containing `offset` so a boundary exists there. */
   private splitAt(offset: number): void {
     if (offset <= 0 || offset >= this.size) return;
     let acc = 0;
@@ -155,8 +157,8 @@ export class SegmentedContent {
       if (offset <= acc + s.len) {
         const local = offset - acc;
         if (local === 0 || local === s.len) return;
-        const left: Segment = { buf: s.buf, start: s.start, len: local };
-        const right: Segment = { buf: s.buf, start: s.start + local, len: s.len - local };
+        const left: MemSegment = { buf: s.buf, start: s.start, len: local };
+        const right: MemSegment = { buf: s.buf, start: s.start + local, len: s.len - local };
         this.segments.splice(i, 1, left, right);
         return;
       }
@@ -173,16 +175,11 @@ export class SegmentedContent {
         }
         this.splitAt(op.offset);
         const i = this.boundaryIndex(op.offset);
-        if (op.data.length > 0) {
-          this.segments.splice(i, 0, { buf: op.data, start: 0, len: op.data.length });
-        }
+        if (op.data.length > 0) this.segments.splice(i, 0, { buf: op.data, start: 0, len: op.data.length });
         this.size += op.data.length;
       } else if (op.kind === OP_DELETE) {
         if (op.offset + op.length > this.size) {
-          throw new FormatError(
-            REASON.DELTA_APPLY_FAILED,
-            `DELETE range [${op.offset}, ${op.offset + op.length}) exceeds size ${this.size}`,
-          );
+          throw new FormatError(REASON.DELTA_APPLY_FAILED, `DELETE exceeds size ${this.size}`);
         }
         this.splitAt(op.offset);
         this.splitAt(op.offset + op.length);
@@ -191,104 +188,48 @@ export class SegmentedContent {
         this.segments.splice(i0, i1 - i0);
         this.size -= op.length;
       } else {
-        const oldLen = op.length;
-        if (op.offset + oldLen > this.size) {
-          throw new FormatError(
-            REASON.DELTA_APPLY_FAILED,
-            `REPLACE range [${op.offset}, ${op.offset + oldLen}) exceeds size ${this.size}`,
-          );
+        if (op.offset + op.length > this.size) {
+          throw new FormatError(REASON.DELTA_APPLY_FAILED, `REPLACE exceeds size ${this.size}`);
         }
         this.splitAt(op.offset);
-        this.splitAt(op.offset + oldLen);
+        this.splitAt(op.offset + op.length);
         const i0 = this.boundaryIndex(op.offset);
-        const i1 = this.boundaryIndex(op.offset + oldLen);
+        const i1 = this.boundaryIndex(op.offset + op.length);
         this.segments.splice(i0, i1 - i0);
-        this.size -= oldLen;
+        this.size -= op.length;
         const i = this.boundaryIndex(op.offset);
-        if (op.data.length > 0) {
-          this.segments.splice(i, 0, { buf: op.data, start: 0, len: op.data.length });
-        }
+        if (op.data.length > 0) this.segments.splice(i, 0, { buf: op.data, start: 0, len: op.data.length });
         this.size += op.data.length;
       }
     }
     return this;
   }
 
-  /** Return the byte spans covering [start, endExclusive). */
-  spans(start: number, endExclusive: number): RangeSpan[] {
-    if (!Number.isInteger(start) || !Number.isInteger(endExclusive) || start < 0 || endExclusive < start || endExclusive > this.size) {
+  slice(start: number, endExclusive: number): Buffer {
+    if (start < 0 || endExclusive < start || endExclusive > this.size) {
       throw new RangeError(`invalid range [${start}, ${endExclusive}) for size ${this.size}`);
     }
-    const spans: RangeSpan[] = [];
+    const out = Buffer.alloc(endExclusive - start);
     let acc = 0;
-    for (let i = 0; i < this.segments.length; i += 1) {
-      const s = this.segments[i];
+    let written = 0;
+    for (const s of this.segments) {
       const segEnd = acc + s.len;
-      if (segEnd <= start) {
-        acc = segEnd;
-        continue;
-      }
+      if (segEnd <= start) { acc = segEnd; continue; }
       if (acc >= endExclusive) break;
       const localStart = Math.max(0, start - acc);
       const localEnd = Math.min(s.len, endExclusive - acc);
       if (localEnd > localStart) {
-        spans.push({ segmentIndex: i, localStart, length: localEnd - localStart });
+        s.buf.copy(out, written, s.start + localStart, s.start + localEnd);
+        written += localEnd - localStart;
       }
       acc = segEnd;
-    }
-    return spans;
-  }
-
-  /** Materialize a range as a fresh Buffer (copies only the requested bytes). */
-  slice(start: number, endExclusive: number): Buffer {
-    const spans = this.spans(start, endExclusive);
-    if (spans.length === 1) {
-      const sp = spans[0];
-      const s = this.segments[sp.segmentIndex];
-      return Buffer.from(s.buf.subarray(s.start + sp.localStart, s.start + sp.localStart + sp.length));
-    }
-    const out = Buffer.alloc(endExclusive - start);
-    let written = 0;
-    for (const sp of spans) {
-      const s = this.segments[sp.segmentIndex];
-      s.buf.copy(out, written, s.start + sp.localStart, s.start + sp.localStart + sp.length);
-      written += sp.length;
     }
     return out;
   }
 
-  /** CRC-32 of the whole restored content, segment by segment. */
   crc32(): number {
     const hasher = new Crc32Hasher();
-    for (const s of this.segments) {
-      hasher.update(s.buf.subarray(s.start, s.start + s.len));
-    }
+    for (const s of this.segments) hasher.update(s.buf.subarray(s.start, s.start + s.len));
     return hasher.digest();
   }
-
-  /**
-   * Write [start, endExclusive) to a Writable, honoring backpressure.
-   * Returns when all bytes have been flushed.
-   */
-  async writeRange(writable: { write(chunk: Buffer): boolean; once(event: 'drain', cb: () => void): unknown }, start: number, endExclusive: number): Promise<void> {
-    const spans = this.spans(start, endExclusive);
-    for (const sp of spans) {
-      const s = this.segments[sp.segmentIndex];
-      const chunk = s.buf.subarray(s.start + sp.localStart, s.start + sp.localStart + sp.length);
-      if (!writable.write(chunk)) {
-        await new Promise<void>((resolve) => writable.once('drain', () => resolve()));
-      }
-    }
-  }
-
-  /** Materialize the entire content (mainly for tests / CLI). */
-  toBuffer(): Buffer {
-    return this.slice(0, this.size);
-  }
-}
-
-/** Convenience: apply an encoded ops stream to a base buffer. */
-export function applyEncodedOps(base: Buffer, opsBytes: Buffer): SegmentedContent {
-  const ops = decodeOps(opsBytes);
-  return SegmentedContent.fromBuffer(base).applyOps(ops);
 }

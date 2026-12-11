@@ -10,11 +10,16 @@
  * Version JSON files are published with temp-file + rename so a reader never
  * observes a half-written record. All state is plain files; a service restart
  * simply re-reads them.
+ *
+ * NOTHING here caches whole payloads: the 256 MiB FULL payload is served by
+ * streaming from disk, keeping the service's resident set bounded regardless
+ * of archive size.
  */
 import fs from 'node:fs/promises';
 import fssync from 'node:fs';
 import path from 'node:path';
 import type { RecordStatus, ReasonCode } from './format';
+import type { OpDescriptor } from './layout';
 
 export interface BlockedBy {
   versionId: number;
@@ -39,6 +44,13 @@ export interface VersionMeta {
   /** For status 'blocked': the nearest unreadable ancestor. */
   blockedBy?: BlockedBy;
   opsCount?: number;
+  /**
+   * Decoded delta ops for a readable DELTA. `dataOffset` is the offset of the
+   * op data inside the version's inflated ops stream (see docs/FORMAT.md).
+   * Persisted so a restart reconstructs the file-backed content layout with
+   * no decompression of the ops stream.
+   */
+  ops?: OpDescriptor[];
   /** Relative blob path inside the archive dir when readable. */
   blob?: string;
   createdAt: number;
@@ -84,13 +96,9 @@ const JSON_SUFFIX = '.json';
 
 export class Store {
   readonly rootDir: string;
-  private readonly blobCache = new Map<string, { buf: Buffer; size: number }>();
-  private cachedBytes = 0;
-  private readonly maxCacheBytes: number;
 
-  constructor(rootDir: string, maxCacheBytes = 512 * 1024 * 1024) {
+  constructor(rootDir: string) {
     this.rootDir = path.resolve(rootDir);
-    this.maxCacheBytes = maxCacheBytes;
   }
 
   archiveDir(archiveId: string): string {
@@ -121,10 +129,28 @@ export class Store {
     return path.join(this.blobsDir(archiveId), `${versionId}.bin`);
   }
 
+  /** Fresh path under tmp/ for an in-flight payload or ops stream. */
+  tmpPath(archiveId: string, versionId: number, tag: string): string {
+    const name = `v${versionId}.${tag}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    return path.join(this.tmpDir(archiveId), name);
+  }
+
   async ensureLayout(archiveId: string): Promise<void> {
     await fs.mkdir(this.versionsDir(archiveId), { recursive: true });
     await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
     await fs.mkdir(this.tmpDir(archiveId), { recursive: true });
+  }
+
+  /** Atomically move a fully verified tmp payload into blobs/. */
+  async commitBlob(archiveId: string, versionId: number, tmpPath: string): Promise<string> {
+    await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
+    const finalPath = this.blobPath(archiveId, versionId);
+    await fs.rename(tmpPath, finalPath);
+    return path.relative(this.archiveDir(archiveId), finalPath);
+  }
+
+  async removeTmp(tmpPath: string): Promise<void> {
+    await fs.rm(tmpPath, { force: true });
   }
 
   async readArchiveMeta(archiveId: string): Promise<ArchiveMeta | null> {
@@ -206,61 +232,7 @@ export class Store {
     await this.atomicWriteJson(this.versionMetaPath(meta.archiveId, meta.versionId), meta);
   }
 
-  /** Persist a verified payload blob atomically. */
-  async writeBlob(archiveId: string, versionId: number, payload: Buffer): Promise<string> {
-    await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
-    const finalPath = this.blobPath(archiveId, versionId);
-    const tmpPath = path.join(this.tmpDir(archiveId), `v${versionId}.${process.pid}.${Date.now()}.tmp`);
-    await fs.writeFile(tmpPath, payload);
-    await fs.rename(tmpPath, finalPath);
-    this.blobCache.set(this.cacheKey(archiveId, versionId), { buf: payload, size: payload.length });
-    this.cachedBytes += payload.length;
-    this.evictCache();
-    return path.relative(this.archiveDir(archiveId), finalPath);
-  }
-
-  async readBlob(archiveId: string, versionId: number): Promise<Buffer> {
-    const key = this.cacheKey(archiveId, versionId);
-    const cached = this.blobCache.get(key);
-    if (cached) return cached.buf;
-    const buf = await fs.readFile(this.blobPath(archiveId, versionId));
-    this.blobCache.set(key, { buf, size: buf.length });
-    this.cachedBytes += buf.length;
-    this.evictCache();
-    return buf;
-  }
-
-  private cacheKey(archiveId: string, versionId: number): string {
-    return `${archiveId}\u0000${versionId}`;
-  }
-
-  private evictCache(): void {
-    while (this.cachedBytes > this.maxCacheBytes && this.blobCache.size > 1) {
-      const oldestKey = this.blobCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      const entry = this.blobCache.get(oldestKey);
-      if (!entry) {
-        this.blobCache.delete(oldestKey);
-        continue;
-      }
-      this.blobCache.delete(oldestKey);
-      this.cachedBytes -= entry.size;
-    }
-  }
-
-  evictArchive(archiveId: string): void {
-    const prefix = `${archiveId}\u0000`;
-    for (const key of [...this.blobCache.keys()]) {
-      if (key.startsWith(prefix)) {
-        const entry = this.blobCache.get(key);
-        if (entry) this.cachedBytes -= entry.size;
-        this.blobCache.delete(key);
-      }
-    }
-  }
-
   async deleteArchive(archiveId: string): Promise<void> {
-    this.evictArchive(archiveId);
     await fs.rm(this.archiveDir(archiveId), { recursive: true, force: true });
   }
 

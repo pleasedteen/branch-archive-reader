@@ -70,7 +70,7 @@ curl -X PUT --data-binary @/tmp/good.labarc \
   http://127.0.0.1:8787/api/v1/archives/demo-good/archive
 ```
 
-> 流式说明：服务不会先把整个归档读入内存；帧按长度前缀切分，单条记录（最大为一个完整快照帧）在帧边界内处理，256 MiB 负载不会被复制成多份。
+> 流式说明：服务不会先把整个归档读入内存；请求体逐块读取，payload（含 256 MiB 快照帧或含 192 MiB 替换数据的压缩增量）以有界分块落盘——RAW 直接拷贝、DEFLATE 以有界流式解压。单条记录的 payload 不会被复制成多份，服务进程峰值 RSS 受 192 MiB 上限约束。
 
 ## 3. 查询归档与版本
 
@@ -82,7 +82,7 @@ curl -X PUT --data-binary @/tmp/good.labarc \
 { "archives": [
   { "id": "demo-good", "label": "...", "createdAt": 1796..., "updatedAt": 1796...,
     "uploads": 1, "versions": 25, "readable": 25, "corrupt": 0, "blocked": 0,
-    "logicalBytes": 268971094 } ] }
+    "logicalBytes": 268973653 } ] }
 ```
 
 ### `GET /api/v1/archives/:archiveId`
@@ -104,13 +104,13 @@ curl -X PUT --data-binary @/tmp/good.labarc \
 统计服务为该归档保留的**所有文件逻辑长度之和**（`stat.size`，即表观字节数，非磁盘块占用）：
 
 ```json
-{ "archiveId": "replay-good", "logicalBytes": 268971094, "logicalMebibytes": 256.511,
+{ "archiveId": "replay-good", "logicalBytes": 268973653, "logicalMebibytes": 256.513,
   "fileCount": 51, "files": [ { "path": "blobs/1.bin", "size": 268435456 }, ... ] }
 ```
 
 ### `DELETE /api/v1/archives/:archiveId`
 
-删除该归档的整个数据目录并清空内存 blob 缓存，返回 `{ "deleted": true, "archiveId" }`。
+删除该归档的整个数据目录，返回 `{ "deleted": true, "archiveId" }`。
 
 ### `GET /health`
 
@@ -184,7 +184,7 @@ curl -sS 'http://127.0.0.1:8787/api/v1/archives/demo-good/versions/3/content?sta
 - 单进程异步服务：上传解析在 `await` 读帧/写文件时让出事件循环，期间的查询请求正常处理。重放命令中的“暂停测试”在 v1 帧完成后挂起上传连接，断言 v1 立即可查、v2 返回 404，恢复后 v2 可读且 CRC 正确。
 - 每个版本的 JSON 元数据经“临时文件 + rename”原子发布；blob 同样先写 `tmp/` 再 rename。读者要么看到旧状态，要么看到完整新状态。
 - 连接中途断开：摄取中止，已提交版本保留；服务不依赖内存状态，所有可读内容与不可读原因都在 `<DATA_DIR>/archives/<id>/` 下。重启进程（或换机器拷贝数据目录）后接口行为一致——重放命令会 kill 并重启真实服务子进程后再次校验。
-- 服务内置 blob LRU 缓存（默认上限 512 MiB，可经构造参数调整），仅为读加速；删除归档时同步驱逐。
+- 服务**不缓存任何整版 payload**：读取时按文件段布局从磁盘流式输出（1 MiB 块），因此 256 MiB 根版、192 MiB 替换增量与重启后的读回都在同一 192 MiB 峰值 RSS 上限内完成。
 
 ## 6. 错误信封
 

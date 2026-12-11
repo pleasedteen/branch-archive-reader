@@ -16,10 +16,12 @@
  *   HEAD   .../content                        headers only
  */
 import http from 'node:http';
+import fs from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { Store } from './store';
 import { ingestArchive } from './ingest';
-import { restoreVersion, VersionNotFoundError, VersionUnreadableError, resolveBlockedRootCause } from './content';
+import { restoreVersion, sourcePath, VersionNotFoundError, VersionUnreadableError, resolveBlockedRootCause } from './content';
+import type { ContentLayout } from './layout';
 import { isValidArchiveId } from './format';
 
 export const SERVICE_VERSION = '1.0.0';
@@ -146,6 +148,44 @@ function writeRangeToResponse(
       },
     );
   });
+}
+
+/**
+ * Stream [start, endExclusive) of a file-backed layout to the response in
+ * bounded chunks, honoring backpressure and respecting client aborts.
+ * Peak memory is one chunk regardless of the requested range length.
+ */
+async function writeLayoutRange(
+  store: Store,
+  archiveId: string,
+  layout: ContentLayout,
+  res: http.ServerResponse,
+  start: number,
+  endExclusive: number,
+): Promise<void> {
+  const CHUNK = 1024 * 1024;
+  for (const seg of layout.resolve(start, endExclusive)) {
+    const file = sourcePath(store, archiveId, seg.source);
+    const fh = await fs.open(file, 'r');
+    try {
+      let pos = seg.offset;
+      let remaining = seg.len;
+      while (remaining > 0) {
+        if (res.destroyed) throw new Error('client closed the response before the range finished');
+        const take = Math.min(remaining, CHUNK);
+        const buffer = Buffer.allocUnsafe(take);
+        const { bytesRead } = await fh.read(buffer, 0, take, pos);
+        if (bytesRead !== take) throw new Error(`short read from ${seg.source}`);
+        if (!res.write(buffer)) {
+          await new Promise<void>((resolve) => res.once('drain', () => resolve()));
+        }
+        pos += take;
+        remaining -= take;
+      }
+    } finally {
+      await fh.close();
+    }
+  }
 }
 
 export function createServer(store: Store): http.Server {
@@ -392,7 +432,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         throw err;
       }
 
-      const { meta, content } = restored;
+      const { meta, layout } = restored;
       const decision = resolveRange(req, url, meta.restoredSize);
       const baseHeaders: Record<string, string> = {
         'Content-Type': 'application/octet-stream',
@@ -423,7 +463,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           res.end();
           return;
         }
-        await writeRangeToResponse(res, (s, e) => content.writeRange(res, s, e + 1), 0, meta.restoredSize - 1);
+        await writeRangeToResponse(res, (s, e) => writeLayoutRange(store, archiveId, layout, res, s, e + 1), 0, meta.restoredSize - 1);
         res.end();
         return;
       }
@@ -438,7 +478,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         res.end();
         return;
       }
-      await writeRangeToResponse(res, (s, e) => content.writeRange(res, s, e + 1), start, end);
+      await writeRangeToResponse(res, (s, e) => writeLayoutRange(store, archiveId, layout, res, s, e + 1), start, end);
       res.end();
       return;
     }

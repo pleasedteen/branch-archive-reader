@@ -14,10 +14,14 @@
  * chunk, never copied into one archive buffer) plus in-process expectations
  * used by the replay assertions.
  */
-import { crc32 } from './crc';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { crc32, Crc32Hasher } from './crc';
 import {
   CODEC_DEFLATE_RAW,
   CODEC_RAW,
+  FRAME_PREFIX_SIZE,
   RECORD_HEADER_SIZE,
   TRAILER_SIZE,
   compressPayload,
@@ -97,10 +101,7 @@ export function randomBuffer(length: number, seed: number): Buffer {
 }
 
 function forkSegments(parent: SegmentedContent): SegmentedContent {
-  const child = new SegmentedContent();
-  child.segments = parent.segments.slice();
-  child.size = parent.size;
-  return child;
+  return parent.fork();
 }
 
 interface RawRecord {
@@ -442,4 +443,410 @@ export function buildTruncatedTailArchive(archiveId = 'replay-trunc'): Truncated
   expectations.push({ versionId: 2, parentId: 1, recordType: 2, status: 'corrupt', reason: 'RECORD_TRUNCATED', restoredSize: h2.restoredSize });
 
   return { archiveId, label, chunks, expectations, contentByVersion, goodVersionId: 1, partialVersionId: 2 };
+}
+
+// ---------------------------------------------------------------------------
+// 192 MiB replacement-delta streaming profile
+//
+// The heavy profile is generated from an *offset-addressable* byte function:
+// the word at absolute position (4 * i) is a pure function of (domain, i). Any
+// span — v1's prefix/suffix, v2's replacement middle, a sibling with a deleted
+// range — can therefore be regenerated exactly and CRC'd without ever
+// materialising 256 MiB. This is what lets the replay validate ranges and full
+// restores of a 256 MiB root + 192 MiB delta while both processes stay under
+// the 192 MiB peak-RSS ceiling.
+// ---------------------------------------------------------------------------
+
+export const HEAVY_FULL_BYTES = 256 * 1024 * 1024;
+export const HEAVY_REPLACE_BYTES = 192 * 1024 * 1024;
+/**
+ * Retained-logical-byte budget for the FULL + 192 MiB compressed-delta archive:
+ * the root (256 MiB) + the compressed, near-incompressible replacement
+ * (~192 MiB) + metadata. Kept under 512 MiB.
+ */
+export const HEAVY_ARCHIVE_BUDGET_BYTES = 512 * 1024 * 1024;
+
+export const HEAVY_REPLACE_START = (HEAVY_FULL_BYTES - HEAVY_REPLACE_BYTES) / 2;
+export const HEAVY_SUFFIX_LEN = HEAVY_FULL_BYTES - HEAVY_REPLACE_START - HEAVY_REPLACE_BYTES;
+
+export const DOMAIN_V1 = 0x1001;
+export const DOMAIN_V2_NEW = 0x2002;
+/** Deleted range used by the sibling branch. */
+export const HEAVY_SIBLING_DELETE_START = 3000;
+export const HEAVY_SIBLING_DELETE_LEN = 256;
+
+/** 32-bit word at word-index `i` for `domain` (a strong integer mix). */
+function heavyWord(domain: number, i: number): number {
+  let x = (Math.imul(i >>> 0, 0x9e3779b1) ^ Math.imul(domain, 0x85ebca6b)) >>> 0;
+  x ^= x >>> 16;
+  x = Math.imul(x, 0x7feb352d) >>> 0;
+  x ^= x >>> 15;
+  x = Math.imul(x, 0x846ca68b) >>> 0;
+  x ^= x >>> 16;
+  return x >>> 0;
+}
+
+/**
+ * Emit bytes [start, start+length) of `domain`'s byte stream in bounded
+ * chunks. Byte at absolute offset `o` is byte `o & 3` of heavyWord(domain,
+ * o >> 2), so it is fully position-addressable.
+ */
+export function heavySpan(
+  domain: number,
+  start: number,
+  length: number,
+  chunkBytes: number,
+  onChunk: (c: Buffer) => void,
+): void {
+  let produced = 0;
+  while (produced < length) {
+    const take = Math.min(chunkBytes, length - produced);
+    const chunk = Buffer.allocUnsafe(take);
+    let i = 0;
+    while (i < take) {
+      const abs = start + produced + i;
+      const w = heavyWord(domain, Math.floor(abs / 4));
+      const lane = abs & 3;
+      const avail = Math.min(4 - lane, take - i);
+      for (let k = 0; k < avail; k += 1) chunk[i + k] = (w >>> (8 * (lane + k))) & 0xff;
+      i += avail;
+    }
+    onChunk(chunk);
+    produced += take;
+  }
+}
+
+/** CRC-32 over [start, start+length) of a domain's byte stream. */
+function heavySpanCrc(domain: number, start: number, length: number, chunkBytes = 8 * 1024 * 1024): number {
+  let crc = 0;
+  heavySpan(domain, start, length, chunkBytes, (c) => { crc = crc32(c, crc); });
+  return crc >>> 0;
+}
+
+/** CRC of v1's content = DOMAIN_V1 over the whole 256 MiB. */
+export function heavyV1ContentCrc(): number {
+  return heavySpanCrc(DOMAIN_V1, 0, HEAVY_FULL_BYTES);
+}
+
+/**
+ * CRC of v2's content: unchanged v1 prefix, replacement middle (DOMAIN_V2_NEW),
+ * unchanged v1 suffix.
+ */
+export function heavyV2ContentCrc(): number {
+  let crc = heavySpanCrc(DOMAIN_V1, 0, HEAVY_REPLACE_START);
+  crc = heavySpanCrcContinuation(crc, DOMAIN_V2_NEW, HEAVY_REPLACE_START, HEAVY_REPLACE_BYTES);
+  return heavySpanCrcContinuation(crc, DOMAIN_V1, HEAVY_REPLACE_START + HEAVY_REPLACE_BYTES, HEAVY_SUFFIX_LEN);
+}
+
+/** CRC of the v1-derived sibling content (v1 minus [3000, 3256)). */
+export function heavySiblingContentCrc(): number {
+  let crc = heavySpanCrc(DOMAIN_V1, 0, HEAVY_SIBLING_DELETE_START);
+  return heavySpanCrcContinuation(
+    crc, DOMAIN_V1, HEAVY_SIBLING_DELETE_START + HEAVY_SIBLING_DELETE_LEN,
+    HEAVY_FULL_BYTES - HEAVY_SIBLING_DELETE_START - HEAVY_SIBLING_DELETE_LEN,
+  );
+}
+
+function heavySpanCrcContinuation(crc: number, domain: number, start: number, length: number, chunkBytes = 8 * 1024 * 1024): number {
+  let acc = crc;
+  heavySpan(domain, start, length, chunkBytes, (c) => { acc = crc32(c, acc); });
+  return acc >>> 0;
+}
+
+export interface LazyArchive {
+  archiveId: string;
+  label: string;
+  expectations: VersionExpectation[];
+  /** Exact total wire length (compressed lengths are pre-computed). */
+  totalBytes(): Promise<number>;
+  /** Produce archive bytes sequentially; `writer` applies backpressure. */
+  push(writer: (chunk: Buffer) => Promise<void> | void): Promise<void>;
+}
+
+function frameScaffold(header: RecordHeaderFields, frameCrc: number): { prefix: Buffer; header: Buffer; trailer: Buffer } {
+  const headerBytes = encodeRecordHeader(header);
+  const prefix = Buffer.alloc(FRAME_PREFIX_SIZE);
+  prefix.writeUInt32LE(RECORD_HEADER_SIZE + header.payloadLength + TRAILER_SIZE, 0);
+  const trailer = Buffer.alloc(TRAILER_SIZE);
+  trailer.writeUInt32LE(frameCrc >>> 0, 0);
+  return { prefix, header: headerBytes, trailer };
+}
+
+/** Reason code the over-declared last edit is classified with. */
+export const HEAVY_OVER_DECLARED_REASON = 'DELTA_OPS_MALFORMED';
+
+/**
+ * Streaming deflate of a one-op REPLACE delta into `tmpPath`:
+ *   opsVersion=1, opCount=1, REPLACE(offset, dataLength=192 MiB + bias,
+ *   length=192 MiB + bias), then exactly 192 MiB of DOMAIN_V2_NEW data.
+ * With bias = +1 the op claims one more data byte than it delivers. The
+ * compressed payload on the wire is exactly `payloadLength` bytes, so frame
+ * CRC / payload CRC / length / decompression all pass; only the ops decoder
+ * sees the short data.
+ */
+async function compressHeavyOps(
+  tmpPath: string,
+  dataLengthBias: number,
+): Promise<{ compressedLength: number; payloadCrc: number }> {
+  const opsHeader = Buffer.alloc(8 + 21);
+  opsHeader.writeUInt32LE(1, 0);
+  opsHeader.writeUInt32LE(1, 4);
+  const op = 8;
+  opsHeader.writeUInt8(3, op);
+  opsHeader.writeBigUInt64LE(BigInt(HEAVY_REPLACE_START), op + 1);
+  opsHeader.writeUInt32LE(HEAVY_REPLACE_BYTES + dataLengthBias, op + 9);
+  opsHeader.writeBigUInt64LE(BigInt(HEAVY_REPLACE_BYTES + dataLengthBias), op + 13);
+
+  const zlib = require('node:zlib');
+  const deflate = zlib.createDeflateRaw({ level: 1 });
+  const outFd = await fs.promises.open(tmpPath, 'w');
+  let compressedLength = 0;
+  const payloadHasher = new Crc32Hasher();
+  const writeChain: Promise<void>[] = [];
+  deflate.on('data', (chunk: Buffer) => {
+    const at = compressedLength;
+    compressedLength += chunk.length;
+    payloadHasher.update(chunk);
+    writeChain.push(outFd.write(chunk, 0, chunk.length, at).then(() => undefined));
+  });
+
+  const writePaced = (chunk: Buffer): Promise<void> => new Promise((resolve, reject) => {
+    const onErr = (e: Error): void => { deflate.off('drain', onDrain); reject(e); };
+    const onDrain = (): void => { deflate.off('error', onErr); resolve(); };
+    deflate.once('error', onErr);
+    if (!deflate.write(chunk)) deflate.once('drain', onDrain);
+    else { deflate.off('error', onErr); resolve(); }
+  });
+
+  try {
+    await writePaced(opsHeader);
+    let produced = 0;
+    while (produced < HEAVY_REPLACE_BYTES) {
+      const take = Math.min(8 * 1024 * 1024, HEAVY_REPLACE_BYTES - produced);
+      const chunk = Buffer.allocUnsafe(take);
+      heavySpan(DOMAIN_V2_NEW, HEAVY_REPLACE_START + produced, take, take, (c) => { chunk.set(c, 0); });
+      await writePaced(chunk);
+      produced += take;
+    }
+    await new Promise<void>((resolve, reject) => {
+      deflate.once('end', () => resolve());
+      deflate.once('error', reject);
+      deflate.end();
+    });
+    await Promise.all(writeChain);
+    // Flush any writes queued by the final 'data' events.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await Promise.all(writeChain);
+  } finally {
+    await outFd.close();
+  }
+  return { compressedLength, payloadCrc: payloadHasher.digest() };
+}
+
+/** A prepared compressed delta: temp file + pre-computed CRCs/header. */
+interface PreparedDelta {
+  tmpPath: string;
+  compressedLength: number;
+  payloadCrc: number;
+  header: RecordHeaderFields;
+}
+
+async function prepareHeavyDelta(
+  prefix: string,
+  dataLengthBias: number,
+  headerFields: Omit<RecordHeaderFields, 'payloadLength' | 'payloadCrc32'>,
+): Promise<PreparedDelta> {
+  const tmpPath = path.join(os.tmpdir(), `labarc-${prefix}-${process.pid}-${Date.now()}.deflate`);
+  const { compressedLength, payloadCrc } = await compressHeavyOps(tmpPath, dataLengthBias);
+  const header: RecordHeaderFields = { ...headerFields, payloadLength: compressedLength, payloadCrc32: payloadCrc };
+  const stat = await fs.promises.stat(tmpPath);
+  if (stat.size !== compressedLength) throw new Error(`deflate temp size ${stat.size} != ${compressedLength}`);
+  // The frame CRC (over header || payload) is computed in the single push-time
+  // pass below, avoiding a redundant 192 MiB re-read here.
+  return { tmpPath, compressedLength, payloadCrc, header };
+}
+
+/** Write v1 (256 MiB RAW FULL) to `writer`, CRCs pre-computed. */
+async function writeV1(writer: (c: Buffer) => Promise<void> | void): Promise<void> {
+  const payloadCrc = heavyV1ContentCrc();
+  const h1: RecordHeaderFields = {
+    recordType: 1, versionId: 1, parentId: 0, restoredSize: HEAVY_FULL_BYTES,
+    codec: CODEC_RAW, payloadLength: HEAVY_FULL_BYTES, payloadCrc32: payloadCrc, contentCrc32: payloadCrc,
+  };
+  const headerBytes = encodeRecordHeader(h1);
+  const frameHasher = new Crc32Hasher();
+  frameHasher.update(headerBytes);
+  heavySpan(DOMAIN_V1, 0, HEAVY_FULL_BYTES, 8 * 1024 * 1024, (c) => frameHasher.update(c));
+  const scaffold = frameScaffold(h1, frameHasher.digest());
+  await writer(scaffold.prefix);
+  await writer(scaffold.header);
+  await streamDomain(DOMAIN_V1, 0, HEAVY_FULL_BYTES, 8 * 1024 * 1024, writer);
+  await writer(scaffold.trailer);
+}
+
+/** Stream a domain span to `writer`, awaiting each chunk (backpressure-safe). */
+async function streamDomain(
+  domain: number,
+  start: number,
+  length: number,
+  chunkBytes: number,
+  writer: (c: Buffer) => Promise<void> | void,
+): Promise<void> {
+  let produced = 0;
+  while (produced < length) {
+    const take = Math.min(chunkBytes, length - produced);
+    const chunk = Buffer.allocUnsafe(take);
+    heavySpan(domain, start + produced, take, take, (c) => chunk.set(c, 0));
+    await writer(chunk);
+    produced += take;
+  }
+}
+
+/** Stream a prepared compressed delta frame from its temp file. */
+async function writePreparedDelta(p: PreparedDelta, writer: (c: Buffer) => Promise<void> | void): Promise<void> {
+  const headerBytes = encodeRecordHeader(p.header);
+  const frameHasher = new Crc32Hasher();
+  frameHasher.update(headerBytes);
+  const prefix = Buffer.alloc(FRAME_PREFIX_SIZE);
+  prefix.writeUInt32LE(RECORD_HEADER_SIZE + p.compressedLength + TRAILER_SIZE, 0);
+  await writer(prefix);
+  await writer(headerBytes);
+  const fh = await fs.promises.open(p.tmpPath, 'r');
+  try {
+    let off = 0;
+    while (off < p.compressedLength) {
+      const take = Math.min(8 * 1024 * 1024, p.compressedLength - off);
+      const buf = Buffer.allocUnsafe(take);
+      const { bytesRead } = await fh.read(buf, 0, take, off);
+      if (bytesRead !== take) throw new Error('temp deflate short read');
+      frameHasher.update(buf);
+      await writer(buf);
+      off += take;
+    }
+  } finally {
+    await fh.close();
+  }
+  const trailer = Buffer.alloc(TRAILER_SIZE);
+  trailer.writeUInt32LE(frameHasher.digest() >>> 0, 0);
+  await writer(trailer);
+}
+
+/** Wire bytes of a small standard record frame (header+payload+trailer). */
+function smallFrame(header: RecordHeaderFields, payload: Buffer): { chunks: Buffer[]; bytes: number } {
+  const chunks = standardRecordChunks({ header, payload });
+  return { chunks, bytes: chunks.reduce((a, c) => a + c.length, 0) };
+}
+
+/**
+ * Two-version archive: 256 MiB RAW root + 192 MiB compressed replacement
+ * delta. Nothing is buffered whole in either process.
+ */
+export function buildHeavyDeltaArchive(archiveId = 'replay-heavy'): LazyArchive {
+  const label = 'labarc replay: 256 MiB root + 192 MiB compressed replacement delta';
+  const v2Crc = heavyV2ContentCrc();
+  const expectations: VersionExpectation[] = [
+    { versionId: 1, parentId: 0, recordType: 1, status: 'readable', restoredSize: HEAVY_FULL_BYTES, contentCrc: heavyV1ContentCrc() },
+    { versionId: 2, parentId: 1, recordType: 2, status: 'readable', restoredSize: HEAVY_FULL_BYTES, contentCrc: v2Crc },
+  ];
+  const headerLen = 32 + Buffer.byteLength(label);
+  let prepared: PreparedDelta | null = null;
+  const prepare = async (): Promise<PreparedDelta> => {
+    prepared ??= await prepareHeavyDelta('heavy', 0, {
+      recordType: 2, versionId: 2, parentId: 1, restoredSize: HEAVY_FULL_BYTES,
+      codec: CODEC_DEFLATE_RAW, contentCrc32: v2Crc,
+    });
+    return prepared;
+  };
+  return {
+    archiveId,
+    label,
+    expectations,
+    async totalBytes() {
+      const p = await prepare();
+      return headerLen + (4 + 56 + HEAVY_FULL_BYTES + 4) + (4 + 56 + p.compressedLength + 4);
+    },
+    async push(writer) {
+      const p = await prepare();
+      await writer(writeArchiveHeader(label, 1700000004000));
+      await writeV1(writer);
+      await writePreparedDelta(p, writer);
+      await fs.promises.rm(p.tmpPath, { force: true });
+      prepared = null;
+    },
+  };
+}
+
+/**
+ * Heavy archive whose LAST edit declares one byte more data than it delivers,
+ * plus a blocked descendant and a readable sibling from the root:
+ *   v1 FULL root (readable)
+ *   v2 DELTA parent 1, REPLACE dataLength = 192 MiB + 1 but 192 MiB delivered
+ *      -> own corruption (DELTA_OPS_MALFORMED), all outer checks pass
+ *   v3 DELTA parent 2 (valid ops) -> blocked, rootCause = v2
+ *   v4 DELTA parent 1 (valid ops) -> readable sibling
+ */
+export function buildHeavyOverDeclaredArchive(archiveId = 'replay-heavy-over'): LazyArchive {
+  const label = 'labarc replay: 256 MiB root + over-declared 192 MiB edit';
+  const v2Crc = heavyV2ContentCrc();
+  const opsV3 = [insertOp(0, Buffer.from('DESCENDANT-OF-OVER-DECLARED-HEAVY', 'ascii'))];
+  const dpV3 = deltaPayload(opsV3);
+  const opsV4 = [deleteOp(HEAVY_SIBLING_DELETE_START, HEAVY_SIBLING_DELETE_LEN)];
+  const dpV4 = deltaPayload(opsV4);
+  const v4Crc = heavySiblingContentCrc();
+
+  const expectations: VersionExpectation[] = [
+    { versionId: 1, parentId: 0, recordType: 1, status: 'readable', restoredSize: HEAVY_FULL_BYTES, contentCrc: heavyV1ContentCrc() },
+    { versionId: 2, parentId: 1, recordType: 2, status: 'corrupt', reason: HEAVY_OVER_DECLARED_REASON, restoredSize: HEAVY_FULL_BYTES + 1 },
+    {
+      versionId: 3, parentId: 2, recordType: 2, status: 'blocked', reason: 'PARENT_UNREADABLE',
+      blockedByVersion: 2, blockedByReason: HEAVY_OVER_DECLARED_REASON, restoredSize: HEAVY_FULL_BYTES + 1,
+    },
+    { versionId: 4, parentId: 1, recordType: 2, status: 'readable', restoredSize: HEAVY_FULL_BYTES - HEAVY_SIBLING_DELETE_LEN, contentCrc: v4Crc },
+  ];
+  const headerLen = 32 + Buffer.byteLength(label);
+  let prepared: PreparedDelta | null = null;
+  let v3: ReturnType<typeof smallFrame> | null = null;
+  let v4: ReturnType<typeof smallFrame> | null = null;
+  const prepare = async (): Promise<PreparedDelta> => {
+    if (!prepared) {
+      prepared = await prepareHeavyDelta('heavy-over', 1, {
+        recordType: 2, versionId: 2, parentId: 1,
+        restoredSize: HEAVY_FULL_BYTES + 1, codec: CODEC_DEFLATE_RAW, contentCrc32: v2Crc,
+      });
+      v3 = smallFrame({
+        recordType: 2, versionId: 3, parentId: 2,
+        restoredSize: HEAVY_FULL_BYTES + 1 + opsV3[0].data.length,
+        codec: CODEC_DEFLATE_RAW, payloadLength: dpV3.payload.length,
+        payloadCrc32: crc32(dpV3.payload) >>> 0, contentCrc32: 0,
+      }, dpV3.payload);
+      v4 = smallFrame({
+        recordType: 2, versionId: 4, parentId: 1,
+        restoredSize: HEAVY_FULL_BYTES - HEAVY_SIBLING_DELETE_LEN,
+        codec: CODEC_DEFLATE_RAW, payloadLength: dpV4.payload.length,
+        payloadCrc32: crc32(dpV4.payload) >>> 0, contentCrc32: v4Crc,
+      }, dpV4.payload);
+    }
+    return prepared;
+  };
+  return {
+    archiveId,
+    label,
+    expectations,
+    async totalBytes() {
+      await prepare();
+      return headerLen + (4 + 56 + HEAVY_FULL_BYTES + 4)
+        + (4 + 56 + prepared!.compressedLength + 4)
+        + v3!.bytes + v4!.bytes;
+    },
+    async push(writer) {
+      const p = await prepare();
+      await writer(writeArchiveHeader(label, 1700000004000));
+      await writeV1(writer);
+      await writePreparedDelta(p, writer);
+      await fs.promises.rm(p.tmpPath, { force: true });
+      prepared = null;
+      for (const c of v3!.chunks) await writer(c);
+      for (const c of v4!.chunks) await writer(c);
+    },
+  };
 }

@@ -1,14 +1,25 @@
 /**
- * Version restoration: walk the parent chain to the FULL root, decode each
- * delta's operation stream and apply it onto the segmented root content.
+ * Version restoration as a file-backed layout.
  *
- * The same code path is used by ingestion verification and HTTP reads, so a
- * version that passed ingestion is restored identically on later requests and
- * after a restart (everything needed lives in Store files).
+ * A readable version is reconstructed by loading its persisted ops descriptors
+ * and those of every ancestor, then replaying them onto a root layout that
+ * points at the FULL blob. No content bytes are read for this step: the
+ * layout is pure segment arithmetic, so the 256 MiB root is never materialised
+ * to answer a small range request or to validate a delta.
+ *
+ * Reads stream the relevant spans straight from disk; verification CRCs the
+ * spans in bounded chunks.
  */
-import { SegmentedContent } from './delta';
-import { decodeOps } from './delta';
-import { decompressPayload, REASON, RECORD_TYPE_DELTA, RECORD_TYPE_FULL } from './format';
+import fs from 'node:fs/promises';
+import { crc32 } from './crc';
+import {
+  FormatError,
+  REASON,
+  RECORD_TYPE_DELTA,
+  RECORD_TYPE_FULL,
+} from './format';
+import { ContentLayout, fullSource, opsSource, type OpDescriptor } from './layout';
+import { decodeOpsInMemory } from './delta';
 import type { Store, VersionMeta } from './store';
 
 export class VersionUnreadableError extends Error {
@@ -28,23 +39,21 @@ export class VersionNotFoundError extends Error {
   }
 }
 
-/** Load a readable version's fully restored segmented content. */
-export async function restoreVersion(store: Store, archiveId: string, versionId: number): Promise<{
+export interface RestoredVersion {
   meta: VersionMeta;
-  content: SegmentedContent;
-}> {
-  const meta = await store.getVersionMeta(archiveId, versionId);
-  if (!meta) throw new VersionNotFoundError(archiveId, versionId);
-  if (meta.status !== 'readable') throw new VersionUnreadableError(meta);
-  const content = await restoreChain(store, archiveId, meta);
-  return { meta, content };
+  layout: ContentLayout;
 }
 
-/**
- * Restore from an already-loaded target meta. Chain order is
- * [target, parent, ..., fullRoot]; we apply root-most delta first.
- */
-export async function restoreChain(store: Store, archiveId: string, target: VersionMeta): Promise<SegmentedContent> {
+/** Map a layout source key to its on-disk blob path. */
+export function sourcePath(store: Store, archiveId: string, source: string): string {
+  const [kind, idText] = source.split(':');
+  const versionId = Number(idText);
+  if (kind === 'full' || kind === 'ops') return store.blobPath(archiveId, versionId);
+  throw new Error(`unknown content source '${source}'`);
+}
+
+/** Rebuild the ordered ancestor chain [target, parent, ..., root]. */
+async function ancestorChain(store: Store, archiveId: string, target: VersionMeta): Promise<VersionMeta[]> {
   const chain: VersionMeta[] = [target];
   let current = target;
   const guard = new Set<number>([target.versionId]);
@@ -57,9 +66,7 @@ export async function restoreChain(store: Store, archiveId: string, target: Vers
         `parent version ${current.parentId} of ${current.versionId} is missing`,
       );
     }
-    if (parent.status !== 'readable') {
-      throw new VersionUnreadableError(parent);
-    }
+    if (parent.status !== 'readable') throw new VersionUnreadableError(parent);
     if (guard.has(parent.versionId)) {
       throw new VersionUnreadableError(
         { ...current, status: 'corrupt', reason: 'PARENT_CHAIN_CYCLE' },
@@ -73,25 +80,79 @@ export async function restoreChain(store: Store, archiveId: string, target: Vers
   if (current.recordType !== RECORD_TYPE_FULL && current.parentId !== 0) {
     throw new VersionUnreadableError(current, 'parent chain too deep');
   }
+  return chain;
+}
 
+/** Ops descriptors for a readable delta (persisted; falls back to the blob). */
+async function loadOps(store: Store, archiveId: string, meta: VersionMeta): Promise<OpDescriptor[]> {
+  if (meta.ops) return meta.ops;
+  // Older metadata without embedded descriptors: the readable delta blob is
+  // stored as its *inflated* ops stream, so it can be decoded directly.
+  const raw = await fs.readFile(store.blobPath(archiveId, meta.versionId));
+  return decodeOpsInMemory(raw);
+}
+
+/** Load a readable version's file-backed layout. */
+export async function restoreVersion(store: Store, archiveId: string, versionId: number): Promise<RestoredVersion> {
+  const meta = await store.getVersionMeta(archiveId, versionId);
+  if (!meta) throw new VersionNotFoundError(archiveId, versionId);
+  if (meta.status !== 'readable') throw new VersionUnreadableError(meta);
+  return { meta, layout: await restoreLayout(store, archiveId, meta) };
+}
+
+/** Build the file-backed layout for an already-loaded readable target. */
+export async function restoreLayout(store: Store, archiveId: string, target: VersionMeta): Promise<ContentLayout> {
+  const chain = await ancestorChain(store, archiveId, target);
   const root = chain[chain.length - 1];
-  if (!root.blob) throw new Error(`readable root ${root.versionId} has no blob`);
-  const rootPayload = await store.readBlob(archiveId, root.versionId);
-  const rootContent = decompressPayload(rootPayload, root.codec);
-  const content = SegmentedContent.fromBuffer(rootContent);
-
+  if (!root.blob && root.status !== 'readable') throw new Error(`root ${root.versionId} unreadable`);
+  const layout = ContentLayout.fromRoot(root.versionId, root.restoredSize);
   for (let i = chain.length - 2; i >= 0; i -= 1) {
     const delta = chain[i];
-    if (!delta.blob) throw new Error(`readable delta ${delta.versionId} has no blob`);
-    const payload = await store.readBlob(archiveId, delta.versionId);
-    const opsBytes = decompressPayload(payload, delta.codec);
-    const ops = decodeOps(opsBytes);
-    content.applyOps(ops);
+    const ops = await loadOps(store, archiveId, delta);
+    layout.applyOps(ops, delta.versionId);
   }
-  if (content.size !== target.restoredSize) {
-    throw new Error(`restored size ${content.size} != declared ${target.restoredSize} for v${target.versionId}`);
+  if (target.recordType !== RECORD_TYPE_DELTA && target.recordType !== RECORD_TYPE_FULL) {
+    throw new Error(`version ${target.versionId} has unsupported recordType ${target.recordType}`);
   }
-  return content;
+  if (layout.size !== target.restoredSize) {
+    throw new Error(`restored size ${layout.size} != declared ${target.restoredSize} for v${target.versionId}`);
+  }
+  return layout;
+}
+
+/**
+ * CRC-32 of the whole restored content, reading the layout's spans from disk
+ * in bounded chunks. Peak memory is one chunk, independent of content size.
+ */
+export async function crcLayout(
+  store: Store,
+  archiveId: string,
+  layout: ContentLayout,
+  chunkBytes = 4 * 1024 * 1024,
+  resolve?: (source: string) => string,
+): Promise<number> {
+  let crc = 0;
+  for (const seg of layout.segs) {
+    const file = resolve ? resolve(seg.source) : sourcePath(store, archiveId, seg.source);
+    const fh = await fs.open(file, 'r');
+    try {
+      let pos = seg.offset;
+      let remaining = seg.len;
+      while (remaining > 0) {
+        const take = Math.min(remaining, chunkBytes);
+        const { buffer } = await fh.read(Buffer.allocUnsafe(take), 0, take, pos);
+        if (buffer.length < take) {
+          throw new FormatError(REASON.CONTENT_CRC_MISMATCH, `short read from ${seg.source} (${buffer.length}/${take})`);
+        }
+        crc = crc32(buffer, crc);
+        pos += take;
+        remaining -= take;
+      }
+    } finally {
+      await fh.close();
+    }
+  }
+  return crc >>> 0;
 }
 
 /**
@@ -129,4 +190,4 @@ export async function resolveBlockedRootCause(
   return ref0 ? { versionId: ref0.versionId, reason: ref0.reason, status: 'blocked' } : null;
 }
 
-export { RECORD_TYPE_FULL, RECORD_TYPE_DELTA };
+export { fullSource, opsSource };

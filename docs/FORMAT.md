@@ -95,7 +95,7 @@ u32 opCount
 4. `REPLACE(offset, length, data)`：先删除 `[offset, offset+length)`，再在同一偏移插入 `data`（新旧长度可不同）。
 5. 一条派生版本的“新增明文”指其 INSERT/REPLACE 的 `data` 总字节数；存储上限场景要求每个派生版本 ≤ 64 KiB（`65536` 字节）。
 
-服务内部用**分段内容模型**表示还原结果：256 MiB 不变主体作为一个共享 Buffer 段，小编辑只新增/切分少量段。范围读只拷贝请求区间，全量 CRC 按段增量计算，因此 24 个小增量不会导致 24 份 256 MiB 物化副本。
+服务内部用**文件段内容布局**（`ContentLayout`）表示还原结果：每个段只是「哪个 blob 文件、起始偏移、长度」的引用。FULL 根版贡献一个覆盖整个 blob 的段；每个 DELTA 的 INSERT/REPLACE 数据贡献一个段，指向该版本 ops 文件中对应数据区间。布局运算是零拷贝的区间切分/拼接，256 MiB 主体与 192 MiB 替换段都只是段引用；范围读从磁盘按块流式输出，全量 CRC 按段增量计算。因此无论版本多大，进程内存峰值都与内容大小无关，24 个小增量或单个 192 MiB 替换都不会产生物化副本。
 
 ## 5. 损坏分类与版本状态
 
@@ -124,7 +124,7 @@ u32 opCount
   tmp/                         临时文件（摄取开始时清理）
 ```
 
-读取时：FULL 解压 blob 得到根内容；DELTA 解压 ops 并沿父链逐段应用。服务**不保留原始上传归档文件**，只保留上述可重建状态；因此原始归档不在手边、服务重启后，仍可查询全部保留版本的内容与不可读状态。
+读取时：FULL blob 作为根段；DELTA 的 ops blob 只保留**各 op 的 data 字节**（op 头在摄取时已解析并转为持久化的偏移描述），版本 JSON 记录每个 data 段在 ops blob 中的偏移与长度。还原按父链构建文件段布局（不读取内容字节），范围读再按段从磁盘流式输出。服务**不保留原始上传归档文件**，只保留上述可重建状态；因此原始归档不在手边、服务重启后，仍可查询全部保留版本的内容与不可读状态。
 
 ## 7. 参考生成器
 
@@ -132,6 +132,9 @@ u32 opCount
   生成 256 MiB 近不可压缩 FULL（确定性伪随机字节，RAW）+ 24 个跨祖先拓扑的 DELTA（每个新增明文 ≤ 64 KiB，循环使用 INSERT/DELETE/REPLACE）。
 - `--profile corrupt`：11 个版本的损坏对照矩阵（含第 5 节全部关键类别与隔离分支）。
 - `--profile trunc`：完整 v1 + 中途截断的 v2 帧。
+- 重型档案（供重放的 192 MiB 内存上限场景）：`buildHeavyDeltaArchive`（256 MiB RAW 根 + 一个 REPLACE 192 MiB 的 DEFLATE 压缩增量）与 `buildHeavyOverDeclaredArchive`（同上，但最后一条编辑的 `dataLength` 多声明 1 字节，附 blocked 子版本与可读兄弟分支）。这两个生成器**以偏移可寻址的确定性字节流**按块产出，从不物化 256/192 MiB 缓冲。
 - `node dist/cli.js inspect <file.labarc>`：逐帧打印头部与各项 CRC/长度校验。
+
+注意：外层帧 CRC / payload CRC / 长度 / 解压通过、但 ops 解码发现某 op 声明的 `dataLength` 超出实际数据时，该版本判为**自身损坏**（`corrupt` + `DELTA_OPS_MALFORMED`，message 形如 `op 0: data truncated`），与父版本不可读导致的 `blocked` 明确区分。
 
 生成器与服务共用 `src/format.ts`、`src/delta.ts`，保证规范、写入、读取三者一致。
