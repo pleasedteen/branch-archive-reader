@@ -13,8 +13,10 @@
     "start": "node dist/server.js",
     "replay": "node dist/replay.js",
     "replay:ts": "node src/replay.ts",
+    "repair-replay": "node dist/repair-replay.js",
+    "repair-replay:ts": "node src/repair-replay.ts",
     "cli": "node dist/cli.js",
-    "clean": "rm -rf dist .replay-data"
+    "clean": "rm -rf dist .replay-data .repair-data"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

@@ -8,7 +8,8 @@
  */
 import { SegmentedContent } from './delta';
 import { decodeOps } from './delta';
-import { decompressPayload, REASON, RECORD_TYPE_DELTA, RECORD_TYPE_FULL } from './format';
+import { decompressPayload, REASON, RECORD_TYPE_DELTA, RECORD_TYPE_FULL, CODEC_CHUNKED_DEFLATE } from './format';
+import { inflateChunkedPlainChunks } from './chunked';
 import type { Store, VersionMeta } from './store';
 
 export class VersionUnreadableError extends Error {
@@ -77,8 +78,21 @@ export async function restoreChain(store: Store, archiveId: string, target: Vers
   const root = chain[chain.length - 1];
   if (!root.blob) throw new Error(`readable root ${root.versionId} has no blob`);
   const rootPayload = await store.readBlob(archiveId, root.versionId);
-  const rootContent = decompressPayload(rootPayload, root.codec);
-  const content = SegmentedContent.fromBuffer(rootContent);
+  let content: SegmentedContent;
+  if (root.codec === CODEC_CHUNKED_DEFLATE) {
+    // Each verified 1 MiB-class plaintext chunk becomes one shared segment;
+    // range reads and CRCs span segment boundaries without materializing a
+    // second full copy.
+    const plainChunks = inflateChunkedPlainChunks(rootPayload);
+    content = new SegmentedContent();
+    for (const plain of plainChunks) {
+      if (plain.length > 0) content.segments.push({ buf: plain, start: 0, len: plain.length });
+      content.size += plain.length;
+    }
+  } else {
+    const rootContent = decompressPayload(rootPayload, root.codec);
+    content = SegmentedContent.fromBuffer(rootContent);
+  }
 
   for (let i = chain.length - 2; i >= 0; i -= 1) {
     const delta = chain[i];

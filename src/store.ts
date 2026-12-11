@@ -21,6 +21,28 @@ export interface BlockedBy {
   reason: ReasonCode | string;
 }
 
+export interface ChunkedMetaInfo {
+  format: 'LABARC/2-CHUNKED';
+  chunkPlainSize: number;
+  chunkCount: number;
+  /** Index of the first bad chunk observed by the latest diagnosis, if any. */
+  firstBadIndex?: number | null;
+  badIndexes?: number[];
+}
+
+export interface ChunkRepairAudit {
+  chunkIndex: number;
+  repairedAt: number;
+  candidateCompressedLength: number;
+  candidateCompressedCrc32: number;
+  /** CRC-32 of the rebuilt container payload after repair. */
+  rebuiltPayloadCrc32: number;
+  /** CRC-32 of the originally uploaded record payload (header payloadCrc32). */
+  recordPayloadCrc32: number;
+  /** True when the rebuilt container is byte-identical to the original upload. */
+  matchesRecordPayload: boolean;
+}
+
 export interface VersionMeta {
   archiveId: string;
   versionId: number;
@@ -44,6 +66,12 @@ export interface VersionMeta {
   createdAt: number;
   /** Wall-clock milliseconds spent verifying this record. */
   verifyMs?: number;
+  /** Present for codec = CHUNKED_DEFLATE FULL versions. */
+  chunked?: ChunkedMetaInfo;
+  /** Audit record of the latest successful single-chunk repair. */
+  chunkRepair?: ChunkRepairAudit;
+  /** Wall-clock ms of the latest descendant revalidation pass. */
+  lastRevalidatedAt?: number;
 }
 
 export interface ArchiveMeta {
@@ -213,7 +241,10 @@ export class Store {
     const tmpPath = path.join(this.tmpDir(archiveId), `v${versionId}.${process.pid}.${Date.now()}.tmp`);
     await fs.writeFile(tmpPath, payload);
     await fs.rename(tmpPath, finalPath);
-    this.blobCache.set(this.cacheKey(archiveId, versionId), { buf: payload, size: payload.length });
+    const key = this.cacheKey(archiveId, versionId);
+    const previous = this.blobCache.get(key);
+    if (previous) this.cachedBytes -= previous.size;
+    this.blobCache.set(key, { buf: payload, size: payload.length });
     this.cachedBytes += payload.length;
     this.evictCache();
     return path.relative(this.archiveDir(archiveId), finalPath);
@@ -228,6 +259,25 @@ export class Store {
     this.cachedBytes += buf.length;
     this.evictCache();
     return buf;
+  }
+
+  /**
+   * Read a retained blob straight from disk, bypassing the LRU cache. Chunk
+   * diagnosis / repair use this so out-of-band storage corruption is observed
+   * even when an earlier read cached the previously-good bytes.
+   */
+  async readBlobFromDisk(archiveId: string, versionId: number): Promise<Buffer> {
+    return fs.readFile(this.blobPath(archiveId, versionId));
+  }
+
+  /** Drop any cached blob bytes (e.g. after an out-of-band file replacement). */
+  invalidateBlobCache(archiveId: string, versionId: number): void {
+    const key = this.cacheKey(archiveId, versionId);
+    const entry = this.blobCache.get(key);
+    if (entry) {
+      this.cachedBytes -= entry.size;
+      this.blobCache.delete(key);
+    }
   }
 
   private cacheKey(archiveId: string, versionId: number): string {

@@ -179,14 +179,101 @@ curl -sS 'http://127.0.0.1:8787/api/v1/archives/demo-good/versions/3/content?sta
   "rootCause": { "versionId": 3, "reason": "COMPRESSED_DATA_TRUNCATED", "status": "corrupt" } } }
 ```
 
-## 5. 并发、暂停与重启语义
+## 5. LABARC/2 分块诊断与块级补件
+
+仅适用于 `codec=2`（LCK1 分块容器）的 FULL 版本；格式细节见 [FORMAT2.md](./FORMAT2.md)。旧格式（LABARC/1，codec 0/1）不受影响、仍按第 2–4 节工作。
+
+### 5.1 查询坏块（逐块诊断 + 状态对账）
+
+### `GET /api/v1/archives/:archiveId/versions/:versionId/chunks`
+
+从服务保留的 `blobs/<vid>.bin` 直接读盘并逐块校验（绕过读缓存，可发现运行期间的盘上损坏）。返回 `200`：
+
+```json
+{
+  "archiveId": "repair-good",
+  "versionId": 1,
+  "version": { "versionId": 1, "status": "corrupt", "reason": "CHUNK_DEFLATE_TRUNCATED",
+               "chunked": { "format": "LABARC/2-CHUNKED", "chunkPlainSize": 1048576,
+                            "chunkCount": 32, "firstBadIndex": 7, "badIndexes": [7] } },
+  "diagnosis": {
+    "format": "LABARC/2-CHUNKED", "containerValid": true, "ok": false,
+    "chunkPlainSize": 1048576, "chunkCount": 32, "restoredSize": 33554432,
+    "contentCrc32": 3866666533, "badIndexes": [7], "firstBadIndex": 7,
+    "chunks": [
+      { "index": 7, "state": "deflate-truncated", "reason": "CHUNK_DEFLATE_TRUNCATED",
+        "detail": "chunk deflate stream truncated: unexpected end of file",
+        "compressedLength": 1048805, "plainLength": 1048576,
+        "compressedCrc32": 2213003145, "plainCrc32": 1940718301, "availableBytes": 33565734 }
+    ]
+  },
+  "repair": { "method": "PUT",
+              "path": "/api/v1/archives/repair-good/versions/1/chunks/7",
+              "acceptedChecks": ["chunk plainLength", "chunk plainCrc32",
+                                 "reassembled restoredSize", "reassembled contentCrc32"] },
+  "revalidated": null
+}
+```
+
+块状态/原因码：`ok`；`truncated/CHUNK_DATA_TRUNCATED`；`compressed-crc-mismatch/CHUNK_COMPRESSED_CRC_MISMATCH`；`deflate-truncated/CHUNK_DEFLATE_TRUNCATED`；`deflate-error/CHUNK_DEFLATE_FAILED`；`plain-length-mismatch/CHUNK_PLAIN_LENGTH_MISMATCH`；`plain-crc-mismatch/CHUNK_PLAIN_CRC_MISMATCH`。
+
+调用该接口会产生持久化对账副作用：坏根发布为 `corrupt/<首块原因>`，其后代子树中可读的 DELTA 改判 `blocked`（`blockedBy` 指向直接父版本及原因，`rootCause` 解析到坏块根）；不相关分支不变。若容器完好而元数据非 readable（例如容器被盘外修复），接口会执行记录级校验、提升根为 readable 并复验整棵子树，响应附带 `revalidated`。
+
+错误：归档/版本不存在 `404`；版本不是 chunked FULL → `400 CHUNK_REPAIR_NOT_SUPPORTED`；blob 缺失 → `409 BLOB_MISSING`。
+
+### 5.2 上传单个补件块
+
+### `PUT /api/v1/archives/:archiveId/versions/:versionId/chunks/:chunkIndex`
+
+（`POST` 同路径为别名。）请求体是该索引对应的**一个原始裸 DEFLATE 压缩块字节串**（无 LCK1 头、非明文、非整个容器）；`Content-Type: application/octet-stream`，体上限 16 MiB。
+
+服务端依次执行：索引合法性 → 目标块必须处于坏状态（否则 `409 CHUNK_NOT_DAMAGED`）→ 候选块通过目录 `plainLength/plainCrc32` 身份门（否则 `409 CHUNK_REPAIR_VERIFY_FAILED`，`error.details` 含 `detailCode` 与期望/实际 CRC）→ 用候选块重建容器并全量诊断 → 重建结果满足记录的 `restoredSize/contentCrc32` → 原子替换 blob、发布根 readable 与 `chunkRepair` 审计 → 广度优先复验子树（好后代恢复 readable；自身受损后代发布各自的 `corrupt` 原因）。任何校验失败都不改动磁盘 blob 与状态。
+
+成功 `200`：
+
+```json
+{ "ok": true, "archiveId": "repair-good", "versionId": 1, "repairedChunk": 7,
+  "version": { "status": "readable", "chunkRepair": { "chunkIndex": 7,
+      "repairedAt": 1796953705652, "candidateCompressedLength": 1048898,
+      "candidateCompressedCrc32": 123456789, "rebuiltPayloadCrc32": 3739462637,
+      "recordPayloadCrc32": 3739462637, "matchesRecordPayload": true } },
+  "diagnosis": { "ok": true, "chunkCount": 32, "chunkPlainSize": 1048576,
+                 "badIndexes": [], "contentCrc32": 3866666533 },
+  "rebuilt": { "payloadLength": 33565830, "payloadCrc32": 3739462637,
+               "recordPayloadCrc32": 3739462637, "matchesRecordPayload": true },
+  "revalidated": [
+    { "versionId": 2, "status": "readable" },
+    { "versionId": 3, "status": "readable" },
+    { "versionId": 7, "status": "corrupt", "reason": "PAYLOAD_CRC_MISMATCH" },
+    { "versionId": 4, "status": "readable" } ] }
+```
+
+curl 操作员流程（32 MiB / 32×1 MiB 场景，坏块 #7）：
+
+```bash
+# 1) 查询坏块（响应 repair.path 即补件地址）
+curl -sS http://127.0.0.1:8787/api/v1/archives/repair-good/versions/1/chunks
+
+# 2) 用维护端保存的第 7 号原始压缩块补件（请求体约 1.0 MiB，不是 32 MiB）
+curl -sS -X PUT --data-binary @chunk-07.deflate \
+  http://127.0.0.1:8787/api/v1/archives/repair-good/versions/1/chunks/7
+
+# 3) 补错块会得到 409 CHUNK_REPAIR_VERIFY_FAILED / CHUNK_NOT_DAMAGED，blob 不变
+# 4) 随后按普通 Range/全量接口读取恢复后的版本
+curl -sS -r 7340132-7344127 \
+  http://127.0.0.1:8787/api/v1/archives/repair-good/versions/1/content -o part.bin
+```
+
+流量预算：单块损坏时，查询（GET 无请求体）+ 一次正确补件（约 `1,048,898 B` 体）的维护端累计上行实测约 `1.0006 MiB`，远低于 `2 MiB` 上限；对照命令 `./scripts/repair-replay.sh` 会用计数 HTTP 客户端断言该上限，并同时验证三类错误补件全部被拒。
+
+## 6. 并发、暂停与重启语义
 
 - 单进程异步服务：上传解析在 `await` 读帧/写文件时让出事件循环，期间的查询请求正常处理。重放命令中的“暂停测试”在 v1 帧完成后挂起上传连接，断言 v1 立即可查、v2 返回 404，恢复后 v2 可读且 CRC 正确。
 - 每个版本的 JSON 元数据经“临时文件 + rename”原子发布；blob 同样先写 `tmp/` 再 rename。读者要么看到旧状态，要么看到完整新状态。
 - 连接中途断开：摄取中止，已提交版本保留；服务不依赖内存状态，所有可读内容与不可读原因都在 `<DATA_DIR>/archives/<id>/` 下。重启进程（或换机器拷贝数据目录）后接口行为一致——重放命令会 kill 并重启真实服务子进程后再次校验。
 - 服务内置 blob LRU 缓存（默认上限 512 MiB，可经构造参数调整），仅为读加速；删除归档时同步驱逐。
 
-## 6. 错误信封
+## 7. 错误信封
 
 所有 JSON 错误统一为：
 
@@ -194,4 +281,4 @@ curl -sS 'http://127.0.0.1:8787/api/v1/archives/demo-good/versions/3/content?sta
 { "error": { "code": "<机器可读码>", "message": "<人类可读说明>", ...上下文 } }
 ```
 
-HTTP 状态约定：`400` 请求/归档头错误；`404` 归档/版本/路由不存在；`409` 版本存在但当前不可读（含损坏与父链阻断）；`416` 范围不可满足；`500` 服务内部错误。
+HTTP 状态约定：`400` 请求/归档头/块索引错误（含 `CHUNK_REPAIR_NOT_SUPPORTED`、`BAD_RANGE`）；`404` 归档/版本/路由不存在；`409` 版本存在但当前不可读（含损坏与父链阻断）或补件校验失败（`CHUNK_REPAIR_VERIFY_FAILED`、`CHUNK_NOT_DAMAGED`、`BLOB_MISSING`）；`413` 补件体超过 16 MiB（`REPAIR_BODY_TOO_LARGE`）；`416` 范围不可满足；`500` 服务内部错误。块诊断接口本身对坏块返回 `200`（诊断是成功的查询），坏块状态在 `diagnosis` 与持久化的 `version.status/reason` 中表达。

@@ -16,6 +16,7 @@ import {
   RECORD_HEADER_SIZE,
   REASON,
   TRAILER_SIZE,
+  CODEC_CHUNKED_DEFLATE,
   decompressPayload,
   parseArchiveHeaderFixed,
   parseRecordHeader,
@@ -23,6 +24,7 @@ import {
   type RecordHeaderFields,
 } from './format';
 import { decodeOps } from './delta';
+import { diagnoseChunkedContainer } from './chunked';
 import { restoreChain } from './content';
 import type { Store, VersionMeta, IngestSummary } from './store';
 
@@ -250,6 +252,82 @@ async function processRecord(
     return { meta };
   }
 
+  // ---- LABARC/2 chunked FULL (codec = CHUNKED_DEFLATE) -------------------
+  // The payload is an LCK1 container. Every chunk is verified independently so
+  // a single truncated chunk is classified with its index while the rest of
+  // the directory stays locatable. The container itself (not the expanded
+  // plaintext) is retained as the version blob for chunk-level repair.
+  if (header.codec === CODEC_CHUNKED_DEFLATE) {
+    const chunkedInfo = {
+      format: 'LABARC/2-CHUNKED' as const,
+      chunkPlainSize: 0,
+      chunkCount: 0,
+      firstBadIndex: null as number | null,
+      badIndexes: [] as number[],
+    };
+    const diagnosis = diagnoseChunkedContainer(payload);
+    if (!diagnosis.containerValid) {
+      chunkedInfo.chunkPlainSize = diagnosis.chunkPlainSize;
+      chunkedInfo.chunkCount = diagnosis.chunkCount;
+      const meta = await markCorrupt(
+        ctx, header,
+        diagnosis.containerError?.code ?? REASON.CHUNK_TABLE_INVALID,
+        diagnosis.containerError?.message ?? 'chunked container invalid',
+        { verifyMs: Date.now() - started, chunked: chunkedInfo },
+      );
+      return { meta };
+    }
+    chunkedInfo.chunkPlainSize = diagnosis.chunkPlainSize;
+    chunkedInfo.chunkCount = diagnosis.chunkCount;
+    chunkedInfo.badIndexes = diagnosis.badIndexes;
+    chunkedInfo.firstBadIndex = diagnosis.firstBadIndex;
+
+    if (!diagnosis.ok) {
+      const first = diagnosis.chunks[diagnosis.firstBadIndex ?? 0];
+      const meta = await markCorrupt(
+        ctx, header,
+        first?.reason ?? REASON.CHUNK_DATA_TRUNCATED,
+        `chunk ${first?.index ?? '?'} of ${diagnosis.chunkCount} is ${first?.state ?? 'bad'}` +
+          `${first?.detail ? `: ${first.detail}` : ''}; badIndexes=[${diagnosis.badIndexes.join(',')}]`,
+        { verifyMs: Date.now() - started, chunked: chunkedInfo },
+      );
+      return { meta };
+    }
+    if (diagnosis.restoredSize !== header.restoredSize) {
+      const meta = await markCorrupt(ctx, header, REASON.RESTORED_SIZE_MISMATCH,
+        `chunked restored size ${diagnosis.restoredSize} != header restoredSize ${header.restoredSize}`,
+        { verifyMs: Date.now() - started, chunked: chunkedInfo });
+      return { meta };
+    }
+    const contentCrc = diagnosis.contentCrc32 >>> 0;
+    if (contentCrc !== (header.contentCrc32 >>> 0)) {
+      const meta = await markCorrupt(ctx, header, REASON.CONTENT_CRC_MISMATCH,
+        `chunked content CRC 0x${contentCrc.toString(16)} != declared 0x${(header.contentCrc32 >>> 0).toString(16)}`,
+        { verifyMs: Date.now() - started, chunked: chunkedInfo });
+      return { meta };
+    }
+    const blob = await ctx.store.writeBlob(ctx.archiveId, header.versionId, payload);
+    const meta: VersionMeta = {
+      archiveId: ctx.archiveId,
+      versionId: header.versionId,
+      recordType: header.recordType,
+      parentId: 0,
+      restoredSize: header.restoredSize,
+      codec: header.codec,
+      payloadLength: header.payloadLength,
+      payloadCrc32: header.payloadCrc32,
+      contentCrc32: header.contentCrc32,
+      status: 'readable',
+      blob,
+      chunked: { ...chunkedInfo, firstBadIndex: null, badIndexes: [] },
+      createdAt: Date.now(),
+      verifyMs: Date.now() - started,
+    };
+    await publishMeta(meta, ctx.store);
+    ctx.committed.set(meta.versionId, meta);
+    return { meta };
+  }
+
   // Decompress (catches truncated compressed streams).
   let decoded: Buffer;
   try {
@@ -319,6 +397,11 @@ async function processRecord(
   }
 
   if (parent.status !== 'readable') {
+    // The delta record itself already passed frame/payload CRC, decompression
+    // and ops decoding; retain its verified payload so that once the ancestor
+    // is repaired the blocked descendant can be re-validated from disk (and
+    // report its own corruption if its blob was independently damaged).
+    const blockedBlob = await ctx.store.writeBlob(ctx.archiveId, header.versionId, payload);
     const meta: VersionMeta = {
       archiveId: ctx.archiveId,
       versionId: header.versionId,
@@ -334,6 +417,7 @@ async function processRecord(
       message: `cannot restore delta because parent version ${parent.versionId} is ${parent.status}${parent.reason ? ` (${parent.reason})` : ''}`,
       blockedBy: { versionId: parent.versionId, reason: parent.reason ?? parent.status },
       opsCount: ops.length,
+      blob: blockedBlob,
       createdAt: Date.now(),
       verifyMs: Date.now() - started,
     };

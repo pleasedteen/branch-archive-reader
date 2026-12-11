@@ -1,15 +1,24 @@
 /**
  * LABARC/1 — public binary archive format used by the lab archive service.
  *
+ * LABARC/2 (see docs/FORMAT2.md) keeps the exact same ArchiveHeader +
+ * RecordFrame framing and adds:
+ *   - magic "LABARC2\0" with formatMajor = 2 (LABARC/1 archives stay readable);
+ *   - codec = 2 (CHUNKED_DEFLATE) for FULL records: the payload is the public
+ *     LCK1 chunked-compression container (1 MiB-class independent raw-deflate
+ *     chunks with a per-chunk directory), enabling chunk-level diagnosis and
+ *     single-chunk repair without re-uploading the whole version.
+ *
  * Stream layout (all integers little-endian):
  *
  *   ArchiveHeader
  *   RecordFrame*
  *
  * ArchiveHeader (fixed 32 bytes + label):
- *   char[8]  magic            = 0x4C 41 42 41 52 43 31 0x00  ("LABARC1\0")
- *   u16      formatMajor      = 1
- *   u16      formatMinor      = 0
+ *   char[8]  magic            LABARC/1: 4C 41 42 41 52 43 31 00 ("LABARC1\0")
+ *                            LABARC/2: 4C 41 42 41 52 43 32 00 ("LABARC2\0")
+ *   u16      formatMajor      1 or 2 (must match the magic family)
+ *   u16      formatMinor      0
  *   u32      fixedHeaderSize  = 32
  *   u64      createdAtUnixMs
  *   u32      labelLength      (<= 256)
@@ -25,14 +34,15 @@
  *       u64 versionId           unique positive id inside the archive
  *       u64 parentId            FULL: 0 ; DELTA: id of an earlier version
  *       u64 restoredSize        length in bytes of the restored version
- *       u32 codec               0 = RAW, 1 = raw DEFLATE (RFC 1951)
+ *       u32 codec               0 = RAW, 1 = raw DEFLATE (RFC 1951),
+ *                               2 = CHUNKED_DEFLATE (LCK1 container, FULL only)
  *       u32 payloadLength       bytes of payload
  *       u32 payloadCrc32        CRC-32 of the payload bytes
  *       u32 contentCrc32        CRC-32 of the fully restored content
  *       u32 flags               reserved, must be 0
  *       u32 headerCrc32         CRC-32 of header bytes [0, 52)
  *     bytes payload[payloadLength]
- *       FULL  -> codec-compressed restored content
+ *       FULL  -> codec-compressed restored content (codec 2: LCK1 container)
  *       DELTA -> codec-compressed encoded operation stream (see delta.ts)
  *     u32 frameCrc32            CRC-32 of RecordHeader + payload
  *
@@ -42,8 +52,13 @@
  */
 import { crc32, Crc32Hasher } from './crc';
 
-export const MAGIC: Buffer = Buffer.from([0x4c, 0x41, 0x42, 0x41, 0x52, 0x43, 0x31, 0x00]);
-export const FORMAT_MAJOR = 1;
+export const MAGIC_V1: Buffer = Buffer.from([0x4c, 0x41, 0x42, 0x41, 0x52, 0x43, 0x31, 0x00]);
+export const MAGIC_V2: Buffer = Buffer.from([0x4c, 0x41, 0x42, 0x41, 0x52, 0x43, 0x32, 0x00]);
+/** Default/current magic is LABARC/1; use MAGIC_V2 for chunked archives. */
+export const MAGIC: Buffer = MAGIC_V1;
+export const FORMAT_MAJOR_V1 = 1;
+export const FORMAT_MAJOR_V2 = 2;
+export const FORMAT_MAJOR = FORMAT_MAJOR_V1;
 export const FORMAT_MINOR = 0;
 
 export const ARCHIVE_HEADER_FIXED_SIZE = 32;
@@ -59,6 +74,14 @@ export const RECORD_TYPE_DELTA = 2;
 
 export const CODEC_RAW = 0;
 export const CODEC_DEFLATE_RAW = 1;
+/**
+ * Chunked raw-DEFLATE container (LCK1) for FULL versions — see chunked.ts and
+ * docs/FORMAT2.md. Each 1 MiB-class plaintext chunk is an independent deflate
+ * stream with its own directory entry (offset/length/dual CRC), so a single
+ * truncated chunk can be located, diagnosed and replaced by index while all
+ * other chunks stay addressable.
+ */
+export const CODEC_CHUNKED_DEFLATE = 2;
 
 /** Upper bound for a single frame body; generous (2 GiB - 1) for the 256 MiB profile. */
 export const MAX_FRAME_LENGTH = 0x7fffffff;
@@ -84,6 +107,20 @@ export const REASON = {
   PARENT_NOT_FOUND: 'PARENT_NOT_FOUND',
   PARENT_UNREADABLE: 'PARENT_UNREADABLE',
   DELTA_APPLY_FAILED: 'DELTA_APPLY_FAILED',
+  // ---- LABARC/2 chunked compression + chunk-level repair ----
+  CHUNK_TABLE_INVALID: 'CHUNK_TABLE_INVALID',
+  CHUNK_INDEX_OUT_OF_RANGE: 'CHUNK_INDEX_OUT_OF_RANGE',
+  CHUNK_DATA_TRUNCATED: 'CHUNK_DATA_TRUNCATED',
+  CHUNK_COMPRESSED_CRC_MISMATCH: 'CHUNK_COMPRESSED_CRC_MISMATCH',
+  CHUNK_DEFLATE_TRUNCATED: 'CHUNK_DEFLATE_TRUNCATED',
+  CHUNK_DEFLATE_FAILED: 'CHUNK_DEFLATE_FAILED',
+  CHUNK_PLAIN_LENGTH_MISMATCH: 'CHUNK_PLAIN_LENGTH_MISMATCH',
+  CHUNK_PLAIN_CRC_MISMATCH: 'CHUNK_PLAIN_CRC_MISMATCH',
+  CHUNK_REPAIR_VERIFY_FAILED: 'CHUNK_REPAIR_VERIFY_FAILED',
+  CHUNK_NOT_DAMAGED: 'CHUNK_NOT_DAMAGED',
+  CHUNK_REPAIR_NOT_SUPPORTED: 'CHUNK_REPAIR_NOT_SUPPORTED',
+  REPAIR_BODY_TOO_LARGE: 'REPAIR_BODY_TOO_LARGE',
+  BLOB_MISSING: 'BLOB_MISSING',
 } as const;
 
 export type ReasonCode = (typeof REASON)[keyof typeof REASON];
@@ -91,6 +128,8 @@ export type ReasonCode = (typeof REASON)[keyof typeof REASON];
 export interface ArchiveHeaderFields {
   createdAtMs: number;
   label: string;
+  /** Format major family (1 = LABARC/1, 2 = LABARC/2 chunked). */
+  formatMajor: number;
 }
 
 export interface RecordHeaderFields {
@@ -119,14 +158,22 @@ export function isValidArchiveId(id: string): boolean {
   return /^[A-Za-z0-9._-]{1,128}$/.test(id);
 }
 
-export function writeArchiveHeader(label: string, createdAtMs: number = Date.now()): Buffer {
+export function writeArchiveHeader(
+  label: string,
+  createdAtMs: number = Date.now(),
+  formatMajor: number = FORMAT_MAJOR_V1,
+): Buffer {
   const labelBytes = Buffer.from(label, 'utf8');
   if (labelBytes.length > MAX_LABEL_LENGTH) {
     throw new FormatError('LABEL_TOO_LONG', `label is ${labelBytes.length} bytes, max ${MAX_LABEL_LENGTH}`);
   }
+  if (formatMajor !== FORMAT_MAJOR_V1 && formatMajor !== FORMAT_MAJOR_V2) {
+    throw new FormatError('BAD_FORMAT_MAJOR', `unsupported archive format major ${formatMajor}`);
+  }
+  const magic = formatMajor === FORMAT_MAJOR_V2 ? MAGIC_V2 : MAGIC_V1;
   const fixed = Buffer.alloc(ARCHIVE_HEADER_FIXED_SIZE);
-  MAGIC.copy(fixed, 0);
-  fixed.writeUInt16LE(FORMAT_MAJOR, 8);
+  magic.copy(fixed, 0);
+  fixed.writeUInt16LE(formatMajor, 8);
   fixed.writeUInt16LE(FORMAT_MINOR, 10);
   fixed.writeUInt32LE(ARCHIVE_HEADER_FIXED_SIZE, 12);
   fixed.writeBigUInt64LE(BigInt(createdAtMs), 16);
@@ -140,18 +187,26 @@ export interface ParsedArchiveHeader {
   label: string;
   labelLength: number;
   totalLength: number;
+  formatMajor: number;
 }
 
 export function parseArchiveHeaderFixed(fixed: Buffer): ParsedArchiveHeader {
-  if (fixed.length < ARCHIVE_HEADER_FIXED_SIZE || !fixed.subarray(0, 8).equals(MAGIC)) {
-    throw new FormatError(REASON.BAD_ARCHIVE_HEADER, 'missing LABARC/1 magic');
+  if (fixed.length < ARCHIVE_HEADER_FIXED_SIZE) {
+    throw new FormatError(REASON.BAD_ARCHIVE_HEADER, 'archive header shorter than 32 bytes');
+  }
+  const isV1 = fixed.subarray(0, 8).equals(MAGIC_V1);
+  const isV2 = fixed.subarray(0, 8).equals(MAGIC_V2);
+  if (!isV1 && !isV2) {
+    throw new FormatError(REASON.BAD_ARCHIVE_HEADER, 'missing LABARC/1 or LABARC/2 magic');
   }
   const major = fixed.readUInt16LE(8);
-  if (major !== FORMAT_MAJOR) {
-    throw new FormatError(REASON.BAD_ARCHIVE_HEADER, `unsupported format major version ${major}`);
+  const expectedMajor = isV2 ? FORMAT_MAJOR_V2 : FORMAT_MAJOR_V1;
+  if (major !== expectedMajor) {
+    throw new FormatError(REASON.BAD_ARCHIVE_HEADER,
+      `magic family ${expectedMajor} but formatMajor field is ${major}`);
   }
-  // minor version is read for diagnostics/future negotiation; v1.x readers
-  // accept any minor within major 1.
+  // minor version is read for diagnostics/future negotiation; readers accept
+  // any minor within a known major family.
   const formatMinor = fixed.readUInt16LE(10);
   void formatMinor;
   const fixedSize = fixed.readUInt32LE(12);
@@ -172,6 +227,7 @@ export function parseArchiveHeaderFixed(fixed: Buffer): ParsedArchiveHeader {
     label: '',
     labelLength,
     totalLength: ARCHIVE_HEADER_FIXED_SIZE + labelLength,
+    formatMajor: major,
   };
 }
 
@@ -223,8 +279,11 @@ export function parseRecordHeader(buf: Buffer): RecordHeaderFields & { headerCrc
   if (fields.recordType !== RECORD_TYPE_FULL && fields.recordType !== RECORD_TYPE_DELTA) {
     throw new FormatError(REASON.BAD_RECORD_HEADER, `unknown record type ${fields.recordType}`);
   }
-  if (fields.codec !== CODEC_RAW && fields.codec !== CODEC_DEFLATE_RAW) {
+  if (fields.codec !== CODEC_RAW && fields.codec !== CODEC_DEFLATE_RAW && fields.codec !== CODEC_CHUNKED_DEFLATE) {
     throw new FormatError(REASON.CODEC_UNSUPPORTED, `unsupported codec ${fields.codec}`);
+  }
+  if (fields.codec === CODEC_CHUNKED_DEFLATE && fields.recordType !== RECORD_TYPE_FULL) {
+    throw new FormatError(REASON.CODEC_UNSUPPORTED, 'CHUNKED_DEFLATE codec is only valid for FULL records');
   }
   if (!Number.isSafeInteger(fields.restoredSize) || fields.restoredSize < 0) {
     throw new FormatError(REASON.BAD_RECORD_HEADER, 'invalid restoredSize');

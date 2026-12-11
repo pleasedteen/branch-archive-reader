@@ -20,10 +20,18 @@ import type { AddressInfo } from 'node:net';
 import { Store } from './store';
 import { ingestArchive } from './ingest';
 import { restoreVersion, VersionNotFoundError, VersionUnreadableError, resolveBlockedRootCause } from './content';
-import { isValidArchiveId } from './format';
+import { isValidArchiveId, REASON } from './format';
+import {
+  diagnoseVersionChunks,
+  repairChunk,
+  parseChunkIndexSegment,
+  RepairHttpError,
+} from './repair';
 
-export const SERVICE_VERSION = '1.0.0';
+export const SERVICE_VERSION = '1.1.0';
 export const MIB = 1024 * 1024;
+/** Max raw repair-piece body (a 1 MiB plaintext chunk stays near 1 MiB compressed). */
+export const MAX_CHUNK_REPAIR_BODY = 16 * MIB;
 
 interface RangeSpec {
   start: number;
@@ -54,6 +62,49 @@ function parseNonNegativeInt(value: string | null | undefined): number | null {
   if (!/^\d+$/.test(value)) return Number.NaN;
   const n = Number(value);
   return Number.isSafeInteger(n) && n >= 0 ? n : Number.NaN;
+}
+
+/** Collect a raw request body up to maxBytes (used by the chunk repair PUT). */
+function readRawBody(req: http.IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const parts: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    const cleanup = (): void => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAbort);
+    };
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onData = (chunk: Buffer): void => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        fail(new RepairHttpError(413, REASON.REPAIR_BODY_TOO_LARGE,
+          `repair body exceeds ${maxBytes} bytes`, { maxBytes, received: size }));
+        req.destroy();
+        return;
+      }
+      parts.push(chunk);
+    };
+    const onEnd = (): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(parts, size));
+    };
+    const onError = (err: Error): void => fail(err);
+    const onAbort = (): void => fail(new Error('client aborted repair request'));
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAbort);
+  });
 }
 
 /**
@@ -225,8 +276,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     json(res, 200, {
       service: 'lab-archive-service',
       version: SERVICE_VERSION,
-      format: 'LABARC/1',
-      docs: ['docs/FORMAT.md', 'docs/API.md'],
+      format: 'LABARC/1 (legacy) + LABARC/2 chunked compression (LCK1)',
+      docs: ['docs/FORMAT.md', 'docs/FORMAT2.md', 'docs/API.md'],
       endpoints: [
         'GET /health',
         'GET /api/v1/archives',
@@ -235,6 +286,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         'GET /api/v1/archives/:id/storage',
         'GET /api/v1/archives/:id/versions/:vid',
         'GET /api/v1/archives/:id/versions/:vid/content',
+        'GET /api/v1/archives/:id/versions/:vid/chunks',
+        'PUT /api/v1/archives/:id/versions/:vid/chunks/:index',
       ],
     });
     return;
@@ -356,6 +409,91 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       }
       const rootCause = meta.status === 'blocked' ? await resolveBlockedRootCause(store, archiveId, meta) : null;
       json(res, 200, { version: meta, rootCause });
+      return;
+    }
+
+    // GET /versions/:vid/chunks — per-chunk diagnosis for a LABARC/2 chunked FULL.
+    if (sub.length === 3 && sub[0] === 'versions' && sub[2] === 'chunks' && method === 'GET') {
+      const versionId = Number(sub[1]);
+      if (!Number.isSafeInteger(versionId) || versionId <= 0) {
+        errorJson(res, 400, 'BAD_VERSION_ID', `version id '${sub[1]}' is not a positive integer`);
+        return;
+      }
+      try {
+        const result = await diagnoseVersionChunks(store, archiveId, versionId);
+        const d = result.diagnosis;
+        json(res, 200, {
+          archiveId,
+          versionId,
+          version: result.meta,
+          diagnosis: d,
+          repair: d.firstBadIndex !== null && !d.ok
+            ? {
+                method: 'PUT',
+                path: `/api/v1/archives/${archiveId}/versions/${versionId}/chunks/${d.firstBadIndex}`,
+                body: 'raw replacement compressed chunk bytes (the same raw-DEFLATE chunk addressed by the directory)',
+                acceptedChecks: ['chunk plainLength', 'chunk plainCrc32', 'reassembled restoredSize', 'reassembled contentCrc32'],
+              }
+            : null,
+          revalidated: result.revalidated ?? null,
+        });
+      } catch (err) {
+        if (err instanceof RepairHttpError) {
+          errorJson(res, err.status, err.code, err.message, { archiveId, versionId, ...err.extra });
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+
+    // PUT/POST /versions/:vid/chunks/:index — upload one replacement chunk.
+    if (sub.length === 4 && sub[0] === 'versions' && sub[2] === 'chunks' && (method === 'PUT' || method === 'POST')) {
+      const versionId = Number(sub[1]);
+      const chunkIndex = parseChunkIndexSegment(sub[3]);
+      if (!Number.isSafeInteger(versionId) || versionId <= 0) {
+        errorJson(res, 400, 'BAD_VERSION_ID', `version id '${sub[1]}' is not a positive integer`);
+        return;
+      }
+      if (chunkIndex === null) {
+        errorJson(res, 400, REASON.CHUNK_INDEX_OUT_OF_RANGE, `chunk index '${sub[3]}' is not a non-negative integer`);
+        return;
+      }
+      let candidate: Buffer;
+      try {
+        candidate = await readRawBody(req, MAX_CHUNK_REPAIR_BODY);
+      } catch (err) {
+        if (err instanceof RepairHttpError) {
+          errorJson(res, err.status, err.code, err.message, { archiveId, versionId, chunkIndex, ...err.extra });
+          return;
+        }
+        throw err;
+      }
+      try {
+        const outcome = await repairChunk(store, archiveId, versionId, chunkIndex, candidate);
+        json(res, 200, {
+          ok: true,
+          archiveId,
+          versionId,
+          repairedChunk: chunkIndex,
+          version: outcome.meta,
+          diagnosis: {
+            ok: outcome.diagnosis.ok,
+            chunkCount: outcome.diagnosis.chunkCount,
+            chunkPlainSize: outcome.diagnosis.chunkPlainSize,
+            badIndexes: outcome.diagnosis.badIndexes,
+            contentCrc32: outcome.diagnosis.contentCrc32,
+          },
+          rebuilt: outcome.rebuilt,
+          revalidated: outcome.revalidated,
+        });
+      } catch (err) {
+        if (err instanceof RepairHttpError) {
+          errorJson(res, err.status, err.code, err.message, { archiveId, versionId, chunkIndex, ...err.extra });
+          return;
+        }
+        throw err;
+      }
       return;
     }
 

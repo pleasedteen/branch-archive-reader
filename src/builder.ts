@@ -18,6 +18,8 @@ import { crc32 } from './crc';
 import {
   CODEC_DEFLATE_RAW,
   CODEC_RAW,
+  CODEC_CHUNKED_DEFLATE,
+  FORMAT_MAJOR_V2,
   RECORD_HEADER_SIZE,
   TRAILER_SIZE,
   compressPayload,
@@ -34,6 +36,7 @@ import {
   replaceOp,
   type Op,
 } from './delta';
+import { encodeChunkedContainer, damageChunkTruncated } from './chunked';
 
 export const GOOD_FULL_BYTES = 256 * 1024 * 1024;
 export const GOOD_DERIVED_COUNT = 24;
@@ -442,4 +445,185 @@ export function buildTruncatedTailArchive(archiveId = 'replay-trunc'): Truncated
   expectations.push({ versionId: 2, parentId: 1, recordType: 2, status: 'corrupt', reason: 'RECORD_TRUNCATED', restoredSize: h2.restoredSize });
 
   return { archiveId, label, chunks, expectations, contentByVersion, goodVersionId: 1, partialVersionId: 2 };
+}
+
+// ---------------------------------------------------------------------------
+// LABARC/2 chunked compression + chunk repair comparison plan
+// ---------------------------------------------------------------------------
+
+export const CHUNKED_PLAN_PLAIN_BYTES = 32 * 1024 * 1024; // 32 MiB plaintext
+export const CHUNKED_PLAN_CHUNK_SIZE = 1024 * 1024;      // 1 MiB per plaintext chunk
+export const CHUNKED_PLAN_CHUNK_COUNT = CHUNKED_PLAN_PLAIN_BYTES / CHUNKED_PLAN_CHUNK_SIZE; // 32
+/** The single chunk the chaos step truncates (inside the 32-chunk root). */
+export const CHUNKED_PLAN_BAD_INDEX = 7;
+
+export interface ChunkedRepairPlan extends BuiltArchive {
+  /** The 32 MiB deterministic near-incompressible root plaintext (oracle). */
+  rootPlain: Buffer;
+  chunkPlainSize: number;
+  chunkCount: number;
+  /** Original good LCK1 container, exactly the v1 record payload. */
+  container: Buffer;
+  /** Pristine compressed chunk bytes per index — the legal repair pieces. */
+  compressedChunks: Buffer[];
+  badChunkIndex: number;
+}
+
+/**
+ * Build the 32 MiB / 32 x 1 MiB chunked scenario with a non-linear descendant
+ * topology plus an independent always-readable branch:
+ *
+ *   v1 FULL  codec=CHUNKED_DEFLATE (32 MiB near-incompressible, 32 chunks)
+ *   v2 DELTA parent=1  insert near offset 1 MiB+777 (touches chunk 1)
+ *   v3 DELTA parent=1  replace near offset 16 MiB+123 (touches chunk 16)
+ *   v4 DELTA parent=2  deep descendant (v1 -> v2 -> v4)
+ *   v5 FULL  codec=RAW, 128 KiB independent root (other branch)
+ *   v6 DELTA parent=5  good branch off the independent root
+ *   v7 DELTA parent=1  good at build time; the replay corrupts its blob later
+ *                      to prove a blocked descendant reports its OWN damage
+ */
+export function buildChunkedRepairPlan(archiveId = 'repair-good'): ChunkedRepairPlan {
+  const label = 'labarc/2 replay: 32MiB chunked full (32x1MiB) + repair comparison';
+  const chunks: Buffer[] = [writeArchiveHeader(label, 1700000004000, FORMAT_MAJOR_V2)];
+  const expectations: VersionExpectation[] = [];
+  const contentByVersion = new Map<number, SegmentedContent>();
+
+  // ---- v1: 32 MiB near-incompressible plaintext, LCK1 chunked deflate ----
+  const rootPlain = Buffer.alloc(CHUNKED_PLAN_PLAIN_BYTES);
+  fillRandom(rootPlain, 0xc0ffee0d);
+  const encoded = encodeChunkedContainer(rootPlain, CHUNKED_PLAN_CHUNK_SIZE, 1);
+  if (encoded.chunkCount !== CHUNKED_PLAN_CHUNK_COUNT) {
+    throw new Error(`expected ${CHUNKED_PLAN_CHUNK_COUNT} chunks, got ${encoded.chunkCount}`);
+  }
+  const rootContent = SegmentedContent.fromBuffer(rootPlain);
+  contentByVersion.set(1, rootContent);
+  const h1: RecordHeaderFields = {
+    recordType: 1,
+    versionId: 1,
+    parentId: 0,
+    restoredSize: rootPlain.length,
+    codec: CODEC_CHUNKED_DEFLATE,
+    payloadLength: encoded.container.length,
+    payloadCrc32: crc32(encoded.container) >>> 0,
+    contentCrc32: encoded.contentCrc32 >>> 0,
+  };
+  chunks.push(...standardRecordChunks({ header: h1, payload: encoded.container }));
+  expectations.push({
+    versionId: 1, parentId: 0, recordType: 1, status: 'readable',
+    restoredSize: rootPlain.length, contentCrc: h1.contentCrc32,
+  });
+
+  const addDelta = (
+    vid: number,
+    parentId: number,
+    ops: Op[],
+  ): void => {
+    const parentContent = contentByVersion.get(parentId)!;
+    const restored = forkSegments(parentContent).applyOps(ops);
+    contentByVersion.set(vid, restored);
+    const { payload } = deltaPayload(ops);
+    const contentCrc = restored.crc32() >>> 0;
+    const header: RecordHeaderFields = {
+      recordType: 2,
+      versionId: vid,
+      parentId,
+      restoredSize: restored.size,
+      codec: CODEC_DEFLATE_RAW,
+      payloadLength: payload.length,
+      payloadCrc32: crc32(payload) >>> 0,
+      contentCrc32: contentCrc,
+    };
+    chunks.push(...standardRecordChunks({ header, payload }));
+    expectations.push({
+      versionId: vid, parentId, recordType: 2, status: 'readable',
+      restoredSize: restored.size, contentCrc,
+    });
+  };
+
+  // ---- v2: INSERT 2 KiB around the chunk-1 boundary coordinates ----
+  const v2Data = Buffer.alloc(2048);
+  Buffer.from('LABARC2-REPAIR v2 insert @1MiB+777 ', 'ascii').copy(v2Data, 0);
+  fillRandom(v2Data.subarray(42), 0x20000002);
+  addDelta(2, 1, [insertOp(CHUNKED_PLAN_CHUNK_SIZE + 777, v2Data)]);
+
+  // ---- v3: REPLACE 512 -> 1024 bytes inside chunk 16 ----
+  const v3New = Buffer.alloc(1024);
+  Buffer.from('LABARC2-REPAIR v3 replace @16MiB+123 ', 'ascii').copy(v3New, 0);
+  fillRandom(v3New.subarray(42), 0x20000003);
+  addDelta(3, 1, [replaceOp(16 * CHUNKED_PLAN_CHUNK_SIZE + 123, 512, v3New)]);
+
+  // ---- v4: deep descendant of v2 ----
+  const v4Data = Buffer.alloc(1024);
+  Buffer.from('LABARC2-REPAIR v4 deep of v2 @5000 ', 'ascii').copy(v4Data, 0);
+  fillRandom(v4Data.subarray(38), 0x20000004);
+  addDelta(4, 2, [insertOp(5000, v4Data)]);
+
+  // ---- v5: independent 128 KiB RAW FULL root (other branch stays readable) ----
+  const c5 = randomBuffer(128 * 1024, 0x51a70005);
+  const c5Crc = crc32(c5) >>> 0;
+  contentByVersion.set(5, SegmentedContent.fromBuffer(c5));
+  const h5: RecordHeaderFields = {
+    recordType: 1, versionId: 5, parentId: 0, restoredSize: c5.length,
+    codec: CODEC_RAW, payloadLength: c5.length, payloadCrc32: c5Crc, contentCrc32: c5Crc,
+  };
+  chunks.push(...standardRecordChunks({ header: h5, payload: c5 }));
+  expectations.push({ versionId: 5, parentId: 0, recordType: 1, status: 'readable', restoredSize: c5.length, contentCrc: c5Crc });
+
+  // ---- v6: good delta off the independent root v5 ----
+  const v6Data = Buffer.alloc(256);
+  Buffer.from('LABARC2-REPAIR v6 independent branch ', 'ascii').copy(v6Data, 0);
+  fillRandom(v6Data.subarray(40), 0x20000006);
+  addDelta(6, 5, [insertOp(4096, v6Data)]);
+
+  // ---- v7: good delta off v1 at build time; replay damages its blob ----
+  const v7Data = Buffer.alloc(4096);
+  Buffer.from('LABARC2-REPAIR v7 will be independently damaged ', 'ascii').copy(v7Data, 0);
+  fillRandom(v7Data.subarray(46), 0x20000007);
+  addDelta(7, 1, [insertOp(24 * CHUNKED_PLAN_CHUNK_SIZE + 55, v7Data)]);
+
+  return {
+    archiveId,
+    label,
+    chunks,
+    expectations,
+    contentByVersion,
+    rootPlain,
+    chunkPlainSize: encoded.chunkPlainSize,
+    chunkCount: encoded.chunkCount,
+    container: encoded.container,
+    compressedChunks: encoded.compressedChunks,
+    badChunkIndex: CHUNKED_PLAN_BAD_INDEX,
+  };
+}
+
+/**
+ * Small LABARC/2 archive whose single chunked FULL has one truncated chunk in
+ * the uploaded bytes (frame checksums are recomputed over the damaged
+ * container), used to assert ingest-time chunk classification.
+ */
+export function buildChunkedUploadCorruptArchive(archiveId = 'repair-upload-corrupt'): BuiltArchive {
+  const label = 'labarc/2 replay: uploaded truncated chunk classified at ingest';
+  const chunks: Buffer[] = [writeArchiveHeader(label, 1700000005000, FORMAT_MAJOR_V2)];
+  const expectations: VersionExpectation[] = [];
+  const contentByVersion = new Map<number, SegmentedContent>();
+
+  const plain = randomBuffer(4 * 1024 * 1024, 0xc0ff1234);
+  const encoded = encodeChunkedContainer(plain, 1024 * 1024, 1);
+  // Damage chunk index 2 of 4: its deflate stream loses the final 96 bytes and
+  // the directory is rebuilt consistently for the truncated bytes; the other
+  // three chunks remain intact and locatable.
+  const damage = damageChunkTruncated(encoded.container, 2, 96);
+  const h1: RecordHeaderFields = {
+    recordType: 1, versionId: 1, parentId: 0, restoredSize: plain.length,
+    codec: CODEC_CHUNKED_DEFLATE, payloadLength: damage.damaged.length,
+    payloadCrc32: crc32(damage.damaged) >>> 0, contentCrc32: crc32(plain) >>> 0,
+  };
+  chunks.push(...standardRecordChunks({ header: h1, payload: damage.damaged }));
+  contentByVersion.set(1, SegmentedContent.fromBuffer(plain));
+  expectations.push({
+    versionId: 1, parentId: 0, recordType: 1, status: 'corrupt',
+    reason: 'CHUNK_DEFLATE_TRUNCATED', restoredSize: plain.length,
+  });
+
+  return { archiveId, label, chunks, expectations, contentByVersion };
 }

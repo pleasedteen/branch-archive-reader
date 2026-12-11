@@ -18,22 +18,32 @@ import {
   FRAME_PREFIX_SIZE,
   RECORD_HEADER_SIZE,
   TRAILER_SIZE,
+  CODEC_CHUNKED_DEFLATE,
   parseArchiveHeaderFixed,
   parseRecordHeader,
 } from './format';
-import { buildCorruptArchive, buildGoodArchive, buildTruncatedTailArchive } from './builder';
+import {
+  buildCorruptArchive,
+  buildGoodArchive,
+  buildTruncatedTailArchive,
+  buildChunkedRepairPlan,
+  buildChunkedUploadCorruptArchive,
+} from './builder';
+import { diagnoseChunkedContainer } from './chunked';
 
 function usage(): void {
-  console.log(`labarc — LABARC/1 archive tool
+  console.log(`labarc — LABARC/1 + LABARC/2 archive tool
 
 Usage:
-  node dist/cli.js create --profile <good|corrupt|trunc> --out <file>
+  node dist/cli.js create --profile <good|corrupt|trunc|chunked|chunked-corrupt> --out <file>
   node dist/cli.js inspect <file>
 
 Profiles:
-  good     256 MiB near-incompressible FULL + 24 derived versions (<=64 KiB new each)
-  corrupt  corruption isolation matrix (truncated deflate / bad checksums / size mismatch)
-  trunc    one good version plus a record cut mid-frame
+  good              256 MiB near-incompressible FULL + 24 derived versions (<=64 KiB new each) [LABARC/1]
+  corrupt           corruption isolation matrix (truncated deflate / bad checksums / size mismatch) [LABARC/1]
+  trunc             one good version plus a record cut mid-frame [LABARC/1]
+  chunked           32 MiB near-incompressible LABARC/2 FULL in 32 x 1 MiB LCK1 chunks + 6 branches
+  chunked-corrupt   4 MiB LABARC/2 chunked FULL with chunk #2 truncated (ingest classification demo)
 `);
 }
 
@@ -65,9 +75,13 @@ async function cmdCreate(args: string[]): Promise<number> {
       ? buildCorruptArchive()
       : profile === 'trunc'
         ? buildTruncatedTailArchive()
-        : null;
+        : profile === 'chunked'
+          ? buildChunkedRepairPlan('cli-chunked')
+          : profile === 'chunked-corrupt'
+            ? buildChunkedUploadCorruptArchive('cli-chunked-corrupt')
+            : null;
   if (!built) {
-    console.error(`error: unknown profile '${profile}' (want good|corrupt|trunc)`);
+    console.error(`error: unknown profile '${profile}' (want good|corrupt|trunc|chunked|chunked-corrupt)`);
     return 2;
   }
   const total = built.chunks.reduce((a, c) => a + c.length, 0);
@@ -103,7 +117,7 @@ function cmdInspect(file: string): number {
     return 1;
   }
   const label = buf.subarray(ARCHIVE_HEADER_FIXED_SIZE, header.totalLength).toString('utf8');
-  console.log(`LABARC/1 archive: ${file}`);
+  console.log(`LABARC/${header.formatMajor} archive: ${file}`);
   console.log(`  label: ${label}`);
   console.log(`  createdAt: ${new Date(header.createdAtMs).toISOString()}`);
   let pos = header.totalLength;
@@ -132,10 +146,26 @@ function cmdInspect(file: string): number {
       const payloadCrcOk = (crc32(payload) >>> 0) === (h.payloadCrc32 >>> 0);
       console.log(
         `  [seq ${seq}] v${h.versionId} ${h.recordType === 1 ? 'FULL ' : 'DELTA'} parent=${h.parentId} ` +
-        `size=${h.restoredSize} codec=${h.codec} payload=${h.payloadLength} ` +
+        `size=${h.restoredSize} codec=${h.codec}${h.codec === CODEC_CHUNKED_DEFLATE ? '(CHUNKED-LCK1)' : ''} payload=${h.payloadLength} ` +
         `hdrCrc=${h.headerCrcValid ? 'ok' : 'BAD'} frameCrc=${frameCrcOk ? 'ok' : 'BAD'} ` +
         `payloadCrc=${payloadCrcOk ? 'ok' : 'BAD'} len=${lengthOk ? 'ok' : 'MISMATCH'}`,
       );
+      if (h.codec === CODEC_CHUNKED_DEFLATE) {
+        const d = diagnoseChunkedContainer(payload);
+        if (!d.containerValid) {
+          console.log(`    LCK1 container INVALID: ${d.containerError?.code} ${d.containerError?.message ?? ''}`);
+        } else {
+          console.log(`    LCK1 chunks=${d.chunkCount} plainChunkSize=${d.chunkPlainSize} restored=${d.restoredSize} ` +
+            `contentCrc=0x${(d.contentCrc32 >>> 0).toString(16)} ok=${d.ok} bad=[${d.badIndexes.join(',')}]`);
+          for (const c of d.chunks) {
+            const mark = c.state === 'ok' ? 'ok ' : `BAD(${c.state}:${c.reason})`;
+            console.log(`      chunk ${String(c.index).padStart(2)} ${mark} ` +
+              `plain=${c.plainLength} compressed=${c.compressedLength} ` +
+              `plainCrc=0x${(c.plainCrc32 >>> 0).toString(16)} compCrc=0x${(c.compressedCrc32 >>> 0).toString(16)}` +
+              (c.detail ? `  ${c.detail}` : ''));
+          }
+        }
+      }
     } catch (err) {
       console.log(`  [seq ${seq}] unparsable record: ${(err as Error).message}`);
     }
