@@ -41,9 +41,36 @@ export interface VersionMeta {
   opsCount?: number;
   /** Relative blob path inside the archive dir when readable. */
   blob?: string;
+  /**
+   * Large INSERT/REPLACE op data that was spooled to disk during streaming
+   * ingestion (one file per large op). Each entry maps an op index in the
+   * encoded ops stream to `blobs/spool/<versionId>.op<opIndex>.bin`.
+   * Small ops stay inside the compressed `blob` and are decoded on demand.
+   */
+  largeOps?: LargeOpRef[];
+  /** Relative path of a spooled decoded FULL content (large DEFLATE FULL). */
+  rootSpool?: string;
   createdAt: number;
   /** Wall-clock milliseconds spent verifying this record. */
   verifyMs?: number;
+}
+
+export interface LargeOpRef {
+  opIndex: number;
+  /** Path relative to the archive directory. */
+  file: string;
+  dataLength: number;
+}
+
+/** A streamed file destination: write chunks with backpressure, then commit. */
+export interface FileSink {
+  /** Final path relative to the archive directory after commit. */
+  readonly relPath: string;
+  write(chunk: Buffer): Promise<void>;
+  /** End the stream, atomically rename tmp file to the final path. */
+  commit(): Promise<string>;
+  /** Destroy the stream and remove the temporary file (failure cleanup). */
+  discard(): Promise<void>;
 }
 
 export interface ArchiveMeta {
@@ -88,13 +115,18 @@ export class Store {
   private cachedBytes = 0;
   private readonly maxCacheBytes: number;
 
-  constructor(rootDir: string, maxCacheBytes = 512 * 1024 * 1024) {
+  constructor(rootDir: string, maxCacheBytes = 64 * 1024 * 1024) {
     this.rootDir = path.resolve(rootDir);
     this.maxCacheBytes = maxCacheBytes;
   }
 
   archiveDir(archiveId: string): string {
     return path.join(this.rootDir, 'archives', archiveId);
+  }
+
+  /** Absolute filesystem path for a path relative to the archive directory. */
+  archiveAbsPath(archiveId: string, relPath: string): string {
+    return path.join(this.archiveDir(archiveId), relPath);
   }
 
   private versionsDir(archiveId: string): string {
@@ -119,6 +151,85 @@ export class Store {
 
   blobPath(archiveId: string, versionId: number): string {
     return path.join(this.blobsDir(archiveId), `${versionId}.bin`);
+  }
+
+  /** Deterministic spool file for one large delta op's raw data. */
+  spoolRelPath(versionId: number, opIndex: number): string {
+    return path.join('blobs', 'spool', `${versionId}.op${opIndex}.bin`);
+  }
+
+  /** Deterministic spool file for a large decoded FULL content. */
+  rootSpoolRelPath(versionId: number): string {
+    return path.join('blobs', 'spool', `${versionId}.root.bin`);
+  }
+
+  /**
+   * Create a streaming sink that writes to a temp file in `tmp/` and renames
+   * it onto `finalRel` (relative to the archive dir) on commit. Large records
+   * use this instead of `writeBlob(Buffer)` so a 192 MiB payload never has to
+   * be assembled in memory.
+   */
+  async createFileSink(archiveId: string, finalRel: string): Promise<FileSink> {
+    await fs.mkdir(path.join(this.archiveDir(archiveId), path.dirname(finalRel)), { recursive: true });
+    const tmpPath = path.join(
+      this.tmpDir(archiveId),
+      `sink.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+    );
+    const finalPath = this.archiveAbsPath(archiveId, finalRel);
+    const ws = fssync.createWriteStream(tmpPath, { flags: 'w' });
+    // Errors are also surfaced to the write/commit promises; a persistent
+    // no-op listener prevents an asynchronous sink error from crashing the
+    // single-process service if a one-shot listener was already removed.
+    ws.on('error', () => undefined);
+    let closed = false;
+    const write = (chunk: Buffer): Promise<void> => new Promise((resolve, reject) => {
+      if (ws.destroyed) {
+        reject(new Error('file sink already destroyed'));
+        return;
+      }
+      const onError = (err: Error): void => {
+        ws.removeListener('drain', onDrain);
+        reject(err);
+      };
+      const onDrain = (): void => {
+        ws.removeListener('error', onError);
+        resolve();
+      };
+      ws.once('error', onError);
+      const ok = ws.write(chunk);
+      if (ok) {
+        ws.removeListener('error', onError);
+        resolve();
+      } else {
+        ws.once('drain', onDrain);
+      }
+    });
+    const commit = (): Promise<string> => new Promise((resolve, reject) => {
+      if (closed) {
+        reject(new Error('file sink already committed'));
+        return;
+      }
+      closed = true;
+      ws.end(() => {
+        fs.rename(tmpPath, finalPath)
+          .then(() => resolve(finalRel))
+          .catch(reject);
+      });
+      ws.once('error', reject);
+    });
+    const discard = async (): Promise<void> => {
+      if (!closed) {
+        closed = true;
+        ws.destroy();
+      }
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+    };
+    return { relPath: finalRel, write, commit, discard };
+  }
+
+  /** Streaming sink for the verified frame payload (`blobs/<vid>.bin`). */
+  createBlobSink(archiveId: string, versionId: number): Promise<FileSink> {
+    return this.createFileSink(archiveId, path.join('blobs', `${versionId}.bin`));
   }
 
   async ensureLayout(archiveId: string): Promise<void> {

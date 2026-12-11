@@ -1,21 +1,36 @@
 /**
- * One-command comparison replay for the lab archive service.
+ * Required one-command comparison replay for the instrument archive task.
  *
- * It orchestrates a REAL service process (dist/server.js) on a loopback port
- * with a fresh data directory, then:
- *   1. builds the 256 MiB + 24 derived storage-limit archive and uploads it
- *      as a streaming PUT;
- *   2. reads every retained version back byte-for-byte (full-stream CRC) and
- *      exercises byte ranges / 206 / 416 against an in-process oracle;
- *   3. builds and uploads the corruption-matrix archive and verifies the
- *      corrupt-vs-blocked distinction and good-ancestor branches;
- *   4. uploads an archive cut mid-last-record and a real socket abort;
- *   5. checks the 384 MiB logical-storage cap;
- *   6. restarts the service process against the same data dir and re-checks
- *      content and unreadable status without any original archive at hand.
+ * The command (run via `./replay.sh` or `npm run replay`):
  *
- * Exits 0 and prints REPLAY_OK only when every assertion passes and the whole
- * run stays under the 80-second budget.
+ *   1. builds the two archive classes from a shared 1 MiB original:
+ *        - inst-small  : 24 compressed incremental edits whose aggregate
+ *                        compressed DELTA payload is < 4 MiB;
+ *        - inst-big    : one DELTA carrying a single 192 MiB INSERT of
+ *                        near-incompressible samples, followed by six edits
+ *                        into that segment;
+ *      plus `inst-offbyone`, the exact fault topology: the LAST edit declares
+ *      restoredSize = actual + 1 (all checksums recomputed), its child is
+ *      blocked, and a later side branch from the last intact ancestor reads
+ *      correctly;
+ *   2. starts a REAL single-process service (`node dist/server.js`) on a
+ *      loopback port with a fresh data dir and uploads all three archives as
+ *      streaming PUTs;
+ *   3. independently verifies every readable version with a full-stream CRC
+ *      against the in-process oracle and exact byte-range probes (including
+ *      deep windows inside the 192 MiB segment and edit sites), and asserts
+ *      the corrupt/blocked classification + 409 envelopes;
+ *   4. measures the service process peak RSS (Linux VmHWM sampled every 25 ms
+ *      plus the /health self-report) for EVERY process incarnation and asserts
+ *      it stays at or below 160 MiB;
+ *   5. kills the service and restarts it against the same data directory, then
+ *      re-runs the status matrix, the off-by-one triad, full CRCs for the
+ *      large roots/terminals and all range probes;
+ *   6. prints REPLAY_OK with assertion counts and exits non-zero on any
+ *      failure or on exceeding the 80 s budget.
+ *
+ * The legacy 256 MiB + corruption-matrix + abort/pause suite remains available
+ * as `npm run replay:legacy` (dist/replay-legacy.js).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import http from 'node:http';
@@ -23,25 +38,26 @@ import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { Crc32Hasher, crc32 } from './crc';
+import { Crc32Hasher } from './crc';
+import { readProcStatus } from './rss';
 import {
-  GOOD_FULL_BYTES,
-  STORAGE_LIMIT_BYTES,
-  buildCorruptArchive,
-  buildGoodArchive,
-  buildPauseArchive,
-  buildTruncatedTailArchive,
-  randomBuffer,
-  type BuiltArchive,
-} from './builder';
-import { writeArchiveHeader, recordFrameChunks, encodeRecordHeader, type RecordHeaderFields } from './format';
+  MIB,
+  ORIGINAL_BYTES,
+  BIG_INSERT_BYTES,
+  SMALL_DELTA_COMPRESSED_LIMIT,
+  SERVICE_RSS_LIMIT_BYTES,
+  REPLAY_BUDGET_MS,
+  SMALL_ARCHIVE_ID,
+  BIG_ARCHIVE_ID,
+  BAD_ARCHIVE_ID,
+  buildAllInstrumentPlans,
+  type InstrumentPlan,
+} from './instrument';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const DATA_DIR = process.env.LAB_REPLAY_DATA_DIR
   ? path.resolve(process.env.LAB_REPLAY_DATA_DIR)
-  : path.join(REPO_ROOT, '.replay-data');
-const DEADLINE_MS = 80_000;
-const BUDGET_WARN_MS = 72_000;
+  : path.join(REPO_ROOT, '.instrument-data');
 
 const tStart = Date.now();
 const failures: string[] = [];
@@ -137,8 +153,16 @@ async function uploadChunks(port: number, archiveId: string, chunks: Buffer[]): 
         for (const chunk of chunks) {
           if (!req.write(chunk)) {
             await new Promise<void>((resolveDrain, rejectDrain) => {
-              req.once('drain', resolveDrain);
-              req.once('error', rejectDrain);
+              const onDrain = (): void => {
+                req.removeListener('error', onError);
+                resolveDrain();
+              };
+              const onError = (err: Error): void => {
+                req.removeListener('drain', onDrain);
+                rejectDrain(err);
+              };
+              req.once('drain', onDrain);
+              req.once('error', onError);
             });
           }
         }
@@ -150,13 +174,13 @@ async function uploadChunks(port: number, archiveId: string, chunks: Buffer[]): 
   });
 }
 
-async function downloadCrc(port: number, urlPath: string): Promise<{ status: number; crc: number; length: number; headers: http.IncomingHttpHeaders }> {
+async function downloadCrc(port: number, urlPath: string): Promise<{ status: number; crc: number; length: number }> {
   return new Promise((resolve, reject) => {
     const req = http.get({ host: '127.0.0.1', port, path: urlPath }, (res) => {
       const hasher = new Crc32Hasher();
       let length = 0;
       res.on('data', (c: Buffer) => { hasher.update(c); length += c.length; });
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, crc: hasher.digest() >>> 0, length, headers: res.headers }));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, crc: hasher.digest() >>> 0, length }));
       res.on('error', reject);
     });
     req.on('error', reject);
@@ -164,31 +188,14 @@ async function downloadCrc(port: number, urlPath: string): Promise<{ status: num
 }
 
 async function rangeGet(port: number, urlPath: string, start: number, end: number): Promise<{
-  status: number; body: Buffer; contentRange?: string; contentLength?: string;
+  status: number; body: Buffer; contentRange?: string;
 }> {
   const r = await httpRequest(port, 'GET', urlPath, { headers: { Range: `bytes=${start}-${end}` } });
-  return {
-    status: r.status,
-    body: r.body,
-    contentRange: r.headers['content-range'],
-    contentLength: r.headers['content-length'],
-  };
-}
-
-async function waitForVersion(port: number, archiveId: string, versionId: number, timeoutMs = 8000): Promise<any> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      const r = await httpRequest(port, 'GET', `/api/v1/archives/${archiveId}/versions/${versionId}`);
-      if (r.status === 200) return JSON.parse(r.body.toString('utf8'));
-    } catch { /* server may still be processing */ }
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${archiveId}/v${versionId}`);
-    await new Promise((r) => setTimeout(r, 50));
-  }
+  return { status: r.status, body: r.body, contentRange: r.headers['content-range'] };
 }
 
 // ---------------------------------------------------------------------------
-// Server process lifecycle
+// Service lifecycle + per-incarnation RSS measurement
 // ---------------------------------------------------------------------------
 
 function freePort(): Promise<number> {
@@ -203,13 +210,16 @@ function freePort(): Promise<number> {
   });
 }
 
-interface RunningServer {
+interface ServiceHandle {
   child: ChildProcess;
   port: number;
+  /** Peak VmHWM observed by the sampler, bytes. */
+  peakHwm: number;
+  stop: () => Promise<void>;
 }
 
-function startServer(dataDir: string): Promise<RunningServer> {
-  return freePort().then((port) => new Promise<RunningServer>((resolve, reject) => {
+function startService(dataDir: string, incarnation: string): Promise<ServiceHandle> {
+  return freePort().then((port) => new Promise<ServiceHandle>((resolve, reject) => {
     const serverJs = path.join(REPO_ROOT, 'dist', 'server.js');
     if (!fs.existsSync(serverJs)) {
       reject(new Error(`${serverJs} missing — run 'npm run build' first`));
@@ -220,399 +230,389 @@ function startServer(dataDir: string): Promise<RunningServer> {
       env: { ...process.env, LAB_ARCHIVE_DATA_DIR: dataDir, PORT: String(port), HOST: '127.0.0.1' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+
     let ready = false;
-    const timer = setTimeout(() => {
-      if (!ready) reject(new Error('server did not become ready within 20s'));
+    let rejected = false;
+    let peakHwm = 0;
+    const sampler = setInterval(() => {
+      if (child.pid === undefined) return;
+      const snap = readProcStatus(child.pid);
+      if (snap.hwmBytes) peakHwm = Math.max(peakHwm, snap.hwmBytes);
+    }, 25);
+    sampler.unref?.();
+
+    const readyTimer = setTimeout(() => {
+      if (!ready && !rejected) {
+        rejected = true;
+        clearInterval(sampler);
+        reject(new Error(`[${incarnation}] service did not become ready within 20s`));
+      }
     }, 20_000);
+
     child.stdout?.on('data', (d: Buffer) => {
       const text = d.toString();
       if (text.includes('LAB_ARCHIVE_READY') && !ready) {
         ready = true;
-        clearTimeout(timer);
-        resolve({ child, port });
+        clearTimeout(readyTimer);
+        log(`[${incarnation}] service ready pid=${child.pid} port=${port}`);
+        resolve(handle);
       }
-      if (process.env.REPLAY_VERBOSE) process.stdout.write(`[server-out] ${text}`);
+      if (process.env.REPLAY_VERBOSE) process.stdout.write(`[${incarnation}-out] ${text}`);
     });
     child.stderr?.on('data', (d: Buffer) => {
-      if (process.env.REPLAY_VERBOSE) process.stderr.write(`[server-err] ${d.toString()}`);
+      if (process.env.REPLAY_VERBOSE) process.stderr.write(`[${incarnation}-err] ${d.toString()}`);
     });
     child.on('exit', (code, signal) => {
-      if (!ready) {
-        clearTimeout(timer);
-        reject(new Error(`server exited early (code=${code} signal=${signal})`));
+      if (!ready && !rejected) {
+        rejected = true;
+        clearTimeout(readyTimer);
+        clearInterval(sampler);
+        reject(new Error(`[${incarnation}] service exited early code=${code} signal=${signal}`));
       }
     });
+
+    let stopped = false;
+    const handle: ServiceHandle = {
+      child,
+      port,
+      get peakHwm(): number {
+        return peakHwm;
+      },
+      async stop(): Promise<void> {
+        if (stopped) return;
+        stopped = true;
+        await new Promise<void>((resolveExit) => {
+          const force = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch { /* noop */ }
+          }, 6000);
+          child.once('exit', () => {
+            clearTimeout(force);
+            resolveExit();
+          });
+          try { child.kill('SIGTERM'); } catch { resolveExit(); }
+        });
+        clearInterval(sampler);
+        // One last HWM read best-effort (the /proc entry may be gone after reap).
+        if (child.pid !== undefined) {
+          const snap = readProcStatus(child.pid);
+          if (snap.hwmBytes) peakHwm = Math.max(peakHwm, snap.hwmBytes);
+        }
+      },
+    };
   }));
 }
 
-async function stopServer(srv: RunningServer | null): Promise<void> {
-  if (!srv) return;
-  await new Promise<void>((resolve) => {
-    const force = setTimeout(() => {
-      try { srv.child.kill('SIGKILL'); } catch { /* noop */ }
-    }, 6000);
-    srv.child.once('exit', () => {
-      clearTimeout(force);
-      resolve();
-    });
-    srv.child.kill('SIGTERM');
-  });
+function assertRssLimit(handle: ServiceHandle, incarnation: string): void {
+  const limit = SERVICE_RSS_LIMIT_BYTES;
+  check(handle.peakHwm > 0, `[${incarnation}] RSS peak measurable via /proc VmHWM`, handle.peakHwm);
+  const mib = handle.peakHwm / MIB;
+  log(`[${incarnation}] service peak RSS (VmHWM) = ${mib.toFixed(2)} MiB; limit = 160 MiB`);
+  check(
+    handle.peakHwm <= limit,
+    `[${incarnation}] single-process service peak RSS ${mib.toFixed(1)} MiB <= 160 MiB`,
+    { peakBytes: handle.peakHwm, limitBytes: limit },
+  );
 }
 
 // ---------------------------------------------------------------------------
-// Real socket abort test
+// Plan verification against the live service
 // ---------------------------------------------------------------------------
 
-async function abortMidUpload(port: number): Promise<void> {
-  const tiny = randomBuffer(64 * 1024, 77);
-  const h1: RecordHeaderFields = {
-    recordType: 1, versionId: 1, parentId: 0, restoredSize: tiny.length,
-    codec: 0, payloadLength: tiny.length, payloadCrc32: 0, contentCrc32: 0,
-  };
-  // Correct CRCs so v1 verifies.
-  const c = crc32(tiny) >>> 0;
-  h1.payloadCrc32 = c; h1.contentCrc32 = c;
-  const v1Chunks = [writeArchiveHeader('replay-abort'), ...Object.values(recordFrameChunks(h1, tiny))];
-
-  await new Promise<void>((resolve) => {
-    const socket = net.connect(port, '127.0.0.1', () => {
-      const head = [
-        'PUT /api/v1/archives/replay-abort/archive HTTP/1.1',
-        'Host: 127.0.0.1',
-        'Content-Type: application/octet-stream',
-        'Content-Length: 67108864',
-        'Connection: close',
-        '',
-        '',
-      ].join('\r\n');
-      socket.write(head);
-      for (const chunk of v1Chunks) socket.write(chunk);
-      // Begin a large v2 frame and cut the connection mid-payload.
-      const h2: RecordHeaderFields = {
-        recordType: 2, versionId: 2, parentId: 1, restoredSize: 1 << 20,
-        codec: 0, payloadLength: 1 << 20, payloadCrc32: 0, contentCrc32: 0,
-      };
-      const prefix = Buffer.alloc(4);
-      prefix.writeUInt32LE(56 + (1 << 20) + 4, 0);
-      socket.write(prefix);
-      socket.write(encodeRecordHeader(h2));
-      socket.write(Buffer.alloc(64 * 1024, 0x5a), () => {
-        socket.destroy();
-        resolve();
-      });
-    });
-    socket.on('error', () => { /* destroy is expected */ resolve(); });
-  });
-
-  // v1 must be committed and readable despite the aborted second record.
-  const meta = await waitForVersion(port, 'replay-abort', 1, 8000);
-  check(meta.version.status === 'readable', 'abort test: v1 committed readable before disconnect', meta.version.status);
-  const r = await rangeGet(port, '/api/v1/archives/replay-abort/versions/1/content', 0, 1023);
-  check(r.status === 206 && r.body.equals(tiny.subarray(0, 1024)), 'abort test: v1 range bytes intact', `status=${r.status}`);
-  const v2 = await httpRequest(port, 'GET', '/api/v1/archives/replay-abort/versions/2');
-  check(v2.status === 404, 'abort test: half-sent v2 is not exposed as readable', `status=${v2.status}`);
+interface VerifyOptions {
+  /** When set, full-stream CRC is only run for these version ids (restart pass). */
+  fullCrcOnly?: Set<number>;
 }
 
-async function pauseAndResume(port: number, plan: BuiltArchive): Promise<void> {
-  const total = plan.chunks.reduce((acc, c) => acc + c.length, 0);
-  // chunks = [archiveHeader, v1.prefix, v1.header, v1.payload, v1.trailer,
-  //           v2.prefix, v2.header, v2.payload, v2.trailer]
-  const firstPart = plan.chunks.slice(0, 5);
-  const rest = plan.chunks.slice(5);
+async function verifyPlan(port: number, plan: InstrumentPlan, tag: string, opts: VerifyOptions = {}): Promise<void> {
+  const detail = await getJson(port, `/api/v1/archives/${plan.archiveId}`);
+  check(!!detail && Array.isArray(detail.versions) && detail.versions.length === plan.expectations.length,
+    `[${tag}] ${plan.archiveId} detail lists ${plan.expectations.length} versions`, detail?.versions?.length);
+  const byId = new Map<number, any>((detail?.versions ?? []).map((v: any) => [v.versionId, v]));
 
-  const socket = net.connect(port, '127.0.0.1');
-  await new Promise<void>((resolve, reject) => {
-    socket.once('connect', () => resolve());
-    socket.once('error', reject);
-  });
-  const head = [
-    'PUT /api/v1/archives/replay-pause/archive HTTP/1.1',
-    'Host: 127.0.0.1',
-    'Content-Type: application/octet-stream',
-    `Content-Length: ${total}`,
-    '',
-    '',
-  ].join('\r\n');
-  socket.write(head);
-  for (const chunk of firstPart) socket.write(chunk);
-  // The request stream is now paused between record v1 and record v2. The
-  // service must still answer queries for the verified v1.
-  const v1 = await waitForVersion(port, plan.archiveId, 1, 8000);
-  check(v1.version.status === 'readable', 'pause test: verified v1 queryable while upload is paused', v1.version.status);
-  const v2during = await httpRequest(port, 'GET', `/api/v1/archives/${plan.archiveId}/versions/2`);
-  check(v2during.status === 404, 'pause test: unverified v2 is not readable while paused', v2during.status);
-  const r1 = await rangeGet(port, `/api/v1/archives/${plan.archiveId}/versions/1/content`, 0, 4095);
-  check(r1.status === 206 && r1.body.equals(plan.contentByVersion.get(1)!.slice(0, 4096)),
-    'pause test: v1 byte range served during pause');
+  for (const exp of plan.expectations) {
+    const v = byId.get(exp.versionId);
+    check(!!v && v.status === exp.status,
+      `[${tag}] ${plan.archiveId} v${exp.versionId} status=${exp.status}`, v?.status);
+    if (exp.reason) {
+      check(v?.reason === exp.reason,
+        `[${tag}] v${exp.versionId} reason=${exp.reason} (got ${v?.reason})`, v?.reason);
+    }
+    if (exp.blockedByVersion !== undefined) {
+      check(v?.blockedBy?.versionId === exp.blockedByVersion && v?.blockedBy?.reason === exp.blockedByReason,
+        `[${tag}] v${exp.versionId} blockedBy v${exp.blockedByVersion}/${exp.blockedByReason}`, v?.blockedBy);
+      const one = await getJson(port, `/api/v1/archives/${plan.archiveId}/versions/${exp.versionId}`);
+      check(one?.rootCause?.versionId === exp.blockedByVersion && one?.rootCause?.reason === exp.blockedByReason,
+        `[${tag}] v${exp.versionId} rootCause resolves to v${exp.blockedByVersion}/${exp.blockedByReason}`, one?.rootCause);
+    }
 
-  // Resume the upload with the complete v2 frame and finish the request.
-  for (const chunk of rest) socket.write(chunk);
-  socket.end();
-  const v2 = await waitForVersion(port, plan.archiveId, 2, 8000);
-  check(v2.version.status === 'readable', 'pause test: v2 verified and readable after resume', v2.version.status);
-  const dl = await downloadCrc(port, `/api/v1/archives/${plan.archiveId}/versions/2/content`);
-  check(dl.status === 200 && dl.crc === (plan.expectations[1].contentCrc! >>> 0),
-    'pause test: resumed v2 full restore CRC matches', { status: dl.status });
-  socket.destroy();
+    const contentPath = `/api/v1/archives/${plan.archiveId}/versions/${exp.versionId}/content`;
+    if (exp.status === 'readable') {
+      const runFull = !opts.fullCrcOnly || opts.fullCrcOnly.has(exp.versionId);
+      if (runFull) {
+        const dl = await downloadCrc(port, contentPath);
+        check(
+          dl.status === 200 && dl.length === exp.restoredSize && dl.crc === (exp.contentCrc! >>> 0),
+          `[${tag}] v${exp.versionId} full restore CRC matches oracle (${exp.restoredSize} bytes)`,
+          { status: dl.status, len: dl.length, gotCrc: dl.crc.toString(16), wantCrc: (exp.contentCrc! >>> 0).toString(16) },
+        );
+      }
+      const probes = plan.probes.get(exp.versionId) ?? [];
+      for (const p of probes) {
+        const rr = await rangeGet(port, contentPath, p.start, p.end);
+        const expected = plan.oracle.get(exp.versionId)!.slice(p.start, p.end + 1);
+        const contentRange = `bytes ${p.start}-${p.end}/${exp.restoredSize}`;
+        check(
+          rr.status === 206 && rr.body.equals(expected) && rr.contentRange === contentRange,
+          `[${tag}] v${exp.versionId} range ${p.label} [${p.start},${p.end}] exact (${p.end - p.start + 1} B, 206)`,
+          { status: rr.status, contentRange: rr.contentRange },
+        );
+      }
+    } else {
+      const r = await httpRequest(port, 'GET', contentPath);
+      let body: any = {};
+      try { body = JSON.parse(r.body.toString('utf8')); } catch { /* non-json */ }
+      const e = body.error ?? {};
+      const reasonOk = !exp.reason || e.reason === exp.reason;
+      check(
+        r.status === 409 && e.code === 'VERSION_NOT_READABLE' && e.status === exp.status && reasonOk,
+        `[${tag}] v${exp.versionId} content refused 409 as ${exp.status}/${exp.reason ?? '-'}`,
+        { http: r.status, error: e },
+      );
+    }
+  }
+}
+
+async function assertOffByOne(port: number, plan: InstrumentPlan, tag: string): Promise<void> {
+  const t = plan.tamper;
+  if (!t) throw new Error('off-by-one plan missing tamper info');
+  const base = `/api/v1/archives/${plan.archiveId}`;
+
+  const d5 = await getJson(port, `${base}/versions/${t.versionId}`);
+  const v5 = d5?.version;
+  check(v5?.status === 'corrupt' && v5?.reason === 'RESTORED_SIZE_MISMATCH',
+    `[${tag}] faulty last edit v${t.versionId} reported version-self corrupt/RESTORED_SIZE_MISMATCH`, v5 ? { status: v5.status, reason: v5.reason } : null);
+  check(t.declaredSize === t.trueSize + 1, 'tamper fixture itself is exactly +1', { trueSize: t.trueSize, declaredSize: t.declaredSize });
+  check(v5?.restoredSize === t.declaredSize,
+    `[${tag}] v${t.versionId} persisted declared size ${t.declaredSize} (actual ${t.trueSize})`, v5?.restoredSize);
+  check(typeof v5?.message === 'string'
+    && v5.message.includes(`restores to ${t.trueSize}`)
+    && v5.message.includes(`declares ${t.declaredSize}`),
+    `[${tag}] v${t.versionId} message pins actual ${t.trueSize} vs declared ${t.declaredSize} (one more)`, v5?.message);
+
+  const c5 = await httpRequest(port, 'GET', `${base}/versions/${t.versionId}/content`);
+  const e5 = JSON.parse(c5.body.toString('utf8')).error ?? {};
+  check(c5.status === 409 && e5.status === 'corrupt' && e5.reason === 'RESTORED_SIZE_MISMATCH',
+    `[${tag}] corrupt v${t.versionId} content endpoint returns 409 corrupt/RESTORED_SIZE_MISMATCH`, { http: c5.status, error: e5 });
+
+  const childId = plan.childVersionId!;
+  const d6 = await getJson(port, `${base}/versions/${childId}`);
+  const v6 = d6?.version;
+  check(v6?.status === 'blocked' && v6?.reason === 'PARENT_UNREADABLE'
+    && v6?.blockedBy?.versionId === t.versionId && v6?.blockedBy?.reason === 'RESTORED_SIZE_MISMATCH',
+    `[${tag}] child v${childId} blocked by corrupt v${t.versionId}`, v6 ? { status: v6.status, reason: v6.reason, blockedBy: v6.blockedBy } : null);
+  check(d6?.rootCause?.versionId === t.versionId && d6?.rootCause?.reason === 'RESTORED_SIZE_MISMATCH',
+    `[${tag}] child v${childId} rootCause is the faulty v${t.versionId}`, d6?.rootCause);
+  const c6 = await httpRequest(port, 'GET', `${base}/versions/${childId}/content`);
+  const e6 = JSON.parse(c6.body.toString('utf8')).error ?? {};
+  check(c6.status === 409 && e6.status === 'blocked' && e6.rootCause?.versionId === t.versionId,
+    `[${tag}] blocked child v${childId} content 409 with rootCause v${t.versionId}`, { http: c6.status, error: e6 });
+
+  for (const vid of plan.sideVersionIds) {
+    const d = await getJson(port, `${base}/versions/${vid}`);
+    check(d?.version?.status === 'readable', `[${tag}] intact side-branch v${vid} readable after the fault`, d?.version?.status);
+  }
+  const v7probe = plan.probes.get(plan.sideRootVersionId!) ?? [];
+  const deep = v7probe.find((p) => p.label.startsWith('side-deep')) ?? v7probe[0];
+  if (deep) {
+    const rr = await rangeGet(port, `${base}/versions/${plan.sideRootVersionId}/content`, deep.start, deep.end);
+    const expected = plan.oracle.get(plan.sideRootVersionId!)!.slice(deep.start, deep.end + 1);
+    check(rr.status === 206 && rr.body.equals(expected),
+      `[${tag}] side branch root v${plan.sideRootVersionId} deep range ${deep.label} still exact (192MiB heritage)`,
+      { status: rr.status });
+  }
+}
+
+async function checkStorageAndSpools(port: number, plans: { small: InstrumentPlan; big: InstrumentPlan; bad: InstrumentPlan }): Promise<void> {
+  // Class-1 budget: retained top-level blobs = 1 MiB original + compressed deltas.
+  const stSmall = await getJson(port, `/api/v1/archives/${SMALL_ARCHIVE_ID}/storage`);
+  check(!!stSmall, 'inst-small /storage responds');
+  const topBlobs = (stSmall.files ?? []).filter((f: any) => f.path.startsWith('blobs/') && !f.path.startsWith('blobs/spool/'));
+  const topBlobBytes = topBlobs.reduce((a: number, f: any) => a + f.size, 0);
+  const expectedSmallBytes = ORIGINAL_BYTES + plans.small.compressedDeltaBytes;
+  log(`inst-small compressed delta sum = ${(plans.small.compressedDeltaBytes / MIB).toFixed(3)} MiB (limit 4 MiB); top-level blob bytes=${topBlobBytes}`);
+  check(plans.small.compressedDeltaBytes < SMALL_DELTA_COMPRESSED_LIMIT,
+    `class-1 incremental compression ${(plans.small.compressedDeltaBytes / MIB).toFixed(3)} MiB < 4 MiB`,
+    plans.small.compressedDeltaBytes);
+  check(topBlobBytes === expectedSmallBytes,
+    'inst-small retained blobs equal 1 MiB original + the measured compressed delta payloads',
+    { topBlobBytes, expectedSmallBytes });
+
+  for (const plan of [plans.big, plans.bad]) {
+    const st = await getJson(port, `/api/v1/archives/${plan.archiveId}/storage`);
+    const spool = (st.files ?? []).find((f: any) => f.path === 'blobs/spool/2.op0.bin');
+    check(!!spool && spool.size === BIG_INSERT_BYTES,
+      `${plan.archiveId}: the 192 MiB INSERT is spooled raw (blobs/spool/2.op0.bin = 192 MiB, no full materialization)`,
+      spool ? spool.size : null);
+    const payloadBlob = (st.files ?? []).find((f: any) => f.path === 'blobs/2.bin');
+    check(!!payloadBlob && payloadBlob.size > 128 * MIB,
+      `${plan.archiveId}: compressed v2 payload blob retained (~192 MiB wire)`, payloadBlob?.size);
+    log(`${plan.archiveId} storage logicalBytes=${(st.logicalBytes / MIB).toFixed(1)} MiB files=${st.fileCount}`);
+  }
+}
+
+function countStatuses(plan: InstrumentPlan): { readable: number; corrupt: number; blocked: number } {
+  return plan.expectations.reduce((acc, e) => {
+    acc[e.status] += 1;
+    return acc;
+  }, { readable: 0, corrupt: 0, blocked: 0 });
 }
 
 // ---------------------------------------------------------------------------
-// Main replay
+// Main
 // ---------------------------------------------------------------------------
 
 async function main(): Promise<number> {
-  console.log('LAB ARCHIVE — full vs corrupt comparison replay');
+  console.log('LAB INSTRUMENT ARCHIVE — two-class comparison + off-by-one isolation + RSS gate');
   console.log(`repo=${REPO_ROOT}`);
   console.log(`data=${DATA_DIR}`);
-  console.log(`deadline=${DEADLINE_MS}ms (dependency install excluded)`);
+  console.log(`budget=${REPLAY_BUDGET_MS / 1000}s, RSS limit=${SERVICE_RSS_LIMIT_BYTES / MIB} MiB per service incarnation`);
 
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
   fs.mkdirSync(DATA_DIR, { recursive: true });
 
-  let server: RunningServer | null = null;
-  let restarted: RunningServer | null = null;
-  const good: BuiltArchive = buildGoodArchive();
-  const corrupt: BuiltArchive = buildCorruptArchive();
-  const trunc: BuiltArchive = buildTruncatedTailArchive();
-  const pause: BuiltArchive = buildPauseArchive();
-  log(`archives built: good chunks=${good.chunks.length}, corrupt chunks=${corrupt.chunks.length}, trunc chunks=${trunc.chunks.length}`);
+  const buildT = Date.now();
+  const plans = buildAllInstrumentPlans();
+  log(`plans built in ${Date.now() - buildT}ms: small=${plans.small.expectations.length} versions (compressed deltas ${(plans.small.compressedDeltaBytes / MIB).toFixed(3)} MiB), big=${plans.big.expectations.length}, bad=${plans.bad.expectations.length}`);
+
+  const handles: ServiceHandle[] = [];
 
   try {
-    server = await startServer(DATA_DIR);
-    const port = server.port;
-    log(`service started on port ${port}`);
+    // ---- Incarnation #1: upload + full comparison -------------------------
+    const svc1 = await startService(DATA_DIR, 'run-1');
+    handles.push(svc1);
+    const port1 = svc1.port;
 
-    const health = await getJson(port, '/health');
-    check(health?.status === 'ok', 'GET /health reports ok', health);
+    const health1 = await getJson(port1, '/health');
+    check(health1?.status === 'ok', 'run-1 /health ok', health1);
+    check(typeof health1?.peakRssBytes === 'number' && health1.peakRssBytes > 0, 'run-1 /health reports VmHWM peak RSS', health1?.peakRssBytes);
 
-    // ---- Phase 1: upload the 256 MiB + 24 derived archive ------------------
-    await phase('upload good archive (256 MiB full + 24 deltas)', async () => {
-      const up = await uploadChunks(port, good.archiveId, good.chunks);
-      check(up.status === 200, 'good upload returns HTTP 200', up.status);
+    await phase('upload class-1 archive (1 MiB original + <4 MiB compressed deltas)', async () => {
+      const up = await uploadChunks(port1, SMALL_ARCHIVE_ID, plans.small.chunks);
+      check(up.status === 200, 'inst-small upload HTTP 200', up.status);
+      const want = countStatuses(plans.small);
       const s = up.report?.summary;
-      check(!!s && s.recordCount === 25, 'good archive ingested 25 records', s);
-      check(s?.readable === 25 && s?.corrupt === 0 && s?.blocked === 0,
-        'all 25 good versions verified readable', s);
+      check(s?.recordCount === plans.small.expectations.length, `inst-small recordCount=${plans.small.expectations.length}`, s);
+      check(s?.readable === want.readable && s?.corrupt === 0 && s?.blocked === 0,
+        `inst-small all ${want.readable} versions readable`, s);
     });
 
-    // ---- Phase 2: historical readback (full CRC + ranges) ----------------
-    await phase('read back all 25 good versions byte-for-byte', async () => {
-      const detail = await getJson(port, `/api/v1/archives/${good.archiveId}`);
-      const byId = new Map<number, any>(detail.versions.map((v: any) => [v.versionId, v]));
-      check(detail.versions.length === 25, 'archive detail lists 25 versions', detail.versions.length);
-      check([...byId.values()].every((v: any) => v.status === 'readable'), 'every listed version is readable');
-
-      for (const exp of good.expectations) {
-        const path0 = `/api/v1/archives/${good.archiveId}/versions/${exp.versionId}/content`;
-        const dl = await downloadCrc(port, path0);
-        const okCrc = dl.status === 200 && dl.length === exp.restoredSize && dl.crc === (exp.contentCrc! >>> 0);
-        check(okCrc, `good v${exp.versionId} full restore CRC matches oracle (${exp.restoredSize} bytes)`,
-          { status: dl.status, gotCrc: dl.crc.toString(16), wantCrc: (exp.contentCrc! >>> 0).toString(16), len: dl.length });
-
-        const oracle = good.contentByVersion.get(exp.versionId)!;
-        const ranges: Array<[number, number]> = [
-          [0, Math.min(8192, exp.restoredSize) - 1],
-          [Math.floor(exp.restoredSize / 2), Math.min(exp.restoredSize - 1, Math.floor(exp.restoredSize / 2) + 65535)],
-        ];
-        for (const [rs, re] of ranges) {
-          const rr = await rangeGet(port, path0, rs, re);
-          const expected = oracle.slice(rs, re + 1);
-          const cr = `bytes ${rs}-${re}/${exp.restoredSize}`;
-          check(
-            rr.status === 206 && rr.body.equals(expected) && rr.contentRange === cr,
-            `good v${exp.versionId} range [${rs},${re}] exact (${re - rs + 1} B, 206 + Content-Range)`,
-            { status: rr.status, contentRange: rr.contentRange },
-          );
-        }
-      }
-
-      // Query-parameter range and 416 semantics.
-      const q = await httpRequest(port, 'GET', `/api/v1/archives/${good.archiveId}/versions/3/content?start=100&length=100`);
-      check(q.status === 206 && q.body.equals(good.contentByVersion.get(3)!.slice(100, 200)),
-        'query range ?start=&length= works', q.status);
-      const bad = await rangeGet(port, `/api/v1/archives/${good.archiveId}/versions/1/content`, 999_999_999_999, 1_000_000_000_000);
-      check(bad.status === 416 && bad.contentRange === `bytes */${GOOD_FULL_BYTES}`,
-        'out-of-range returns 416 with Content-Range: bytes */size', { status: bad.status, contentRange: bad.contentRange });
-    });
-
-    // ---- Phase 3: storage cap ---------------------------------------------
-    await phase('storage cap accounting', async () => {
-      const st = await getJson(port, `/api/v1/archives/${good.archiveId}/storage`);
-      check(!!st, 'storage endpoint responds');
-      log(`replay-good retained logicalBytes=${st.logicalBytes} (${st.logicalMebibytes} MiB), files=${st.fileCount}, limit=384 MiB`);
-      for (const f of st.files.slice(0, 6)) log(`  ${f.size}  ${f.path}`);
-      check(st.logicalBytes <= STORAGE_LIMIT_BYTES,
-        `logical size ${(st.logicalBytes / 1024 / 1024).toFixed(2)} MiB <= 384 MiB`, st.logicalBytes);
-      const baseBlob = st.files.find((f: any) => f.path === 'blobs/1.bin');
-      check(!!baseBlob && baseBlob.size === 256 * 1024 * 1024, 'v1 blob is exactly the 256 MiB full snapshot (no full-copy-per-version)', baseBlob);
-      const deltaBytes = st.files.filter((f: any) => f.path.startsWith('blobs/') && f.path !== 'blobs/1.bin').reduce((a: number, f: any) => a + f.size, 0);
-      check(deltaBytes < 8 * 1024 * 1024, `24 delta blobs total ${(deltaBytes / 1024).toFixed(1)} KiB (small incremental storage)`, deltaBytes);
-    });
-
-    // ---- Phase 4: corrupt archive matrix -----------------------------------
-    await phase('upload corrupt archive and classify every failure', async () => {
-      const up = await uploadChunks(port, corrupt.archiveId, corrupt.chunks);
-      check(up.status === 200, 'corrupt archive upload itself completes (per-version failures are reported)', up.status);
+    await phase('upload class-2 archive (1 MiB original + single 192 MiB insert + edits)', async () => {
+      const up = await uploadChunks(port1, BIG_ARCHIVE_ID, plans.big.chunks);
+      check(up.status === 200, 'inst-big upload HTTP 200 (192 MiB streaming frame)', up.status);
+      const want = countStatuses(plans.big);
       const s = up.report?.summary;
-      check(s?.recordCount === 11 && s.readable === 5 && s.corrupt === 5 && s.blocked === 1,
-        `corrupt matrix counts readable=5 corrupt=5 blocked=1 (got ${JSON.stringify(s)})`, s);
-
-      for (const exp of corrupt.expectations) {
-        const detail = await getJson(port, `/api/v1/archives/${corrupt.archiveId}/versions/${exp.versionId}`);
-        const v = detail?.version;
-        check(!!v && v.status === exp.status,
-          `corrupt v${exp.versionId} status=${exp.status}`, v?.status);
-        if (exp.reason) {
-          check(v?.reason === exp.reason, `corrupt v${exp.versionId} reason=${exp.reason}`, v?.reason);
-        }
-        if (exp.blockedByVersion !== undefined) {
-          check(v?.blockedBy?.versionId === exp.blockedByVersion && v?.blockedBy?.reason === exp.blockedByReason,
-            `blocked v${exp.versionId} points at unreadable parent v${exp.blockedByVersion}/${exp.blockedByReason}`,
-            v?.blockedBy);
-          check(detail?.rootCause?.versionId === exp.blockedByVersion && detail?.rootCause?.reason === exp.blockedByReason,
-            `v${exp.versionId} rootCause resolves to v${exp.blockedByVersion} (the corrupted ancestor)`, detail?.rootCause);
-        }
-      }
-
-      // Read endpoints must refuse unreadable versions with the right class.
-      const refusalCases: Array<[number, string, string]> = [
-        [3, 'corrupt', 'COMPRESSED_DATA_TRUNCATED'],
-        [4, 'blocked', 'PARENT_UNREADABLE'],
-        [6, 'corrupt', 'TRAILER_CRC_MISMATCH'],
-        [7, 'corrupt', 'MISSING_TRAILER_CHECKSUM'],
-        [8, 'corrupt', 'RESTORED_SIZE_MISMATCH'],
-        [10, 'corrupt', 'PAYLOAD_CRC_MISMATCH'],
-      ];
-      for (const [vid, status, reason] of refusalCases) {
-        const r = await httpRequest(port, 'GET', `/api/v1/archives/${corrupt.archiveId}/versions/${vid}/content`);
-        const body = JSON.parse(r.body.toString('utf8'));
-        const e = body.error ?? {};
-        check(r.status === 409 && e.code === 'VERSION_NOT_READABLE'
-          && e.status === status && e.reason === reason,
-          `content v${vid} refused 409 as ${status}/${reason}`, { http: r.status, error: e });
-      }
-      const v4 = JSON.parse((await httpRequest(port, 'GET', `/api/v1/archives/${corrupt.archiveId}/versions/4/content`)).body.toString('utf8'));
-      check(v4.error?.rootCause?.versionId === 3, 'blocked v4 response names root corrupt ancestor v3', v4.error?.rootCause);
-
-      // Good branches after damage must still read correctly by range and CRC.
-      for (const vid of [1, 2, 5, 9, 11]) {
-        const exp = corrupt.expectations.find((e) => e.versionId === vid)!;
-        const dl = await downloadCrc(port, `/api/v1/archives/${corrupt.archiveId}/versions/${vid}/content`);
-        check(dl.status === 200 && dl.crc === (exp.contentCrc! >>> 0) && dl.length === exp.restoredSize,
-          `corrupt-archive good v${vid} full restore CRC matches`, { status: dl.status });
-        const oracle = corrupt.contentByVersion.get(vid)!;
-        const probes: Array<[number, number]> = [
-          [0, Math.min(4095, exp.restoredSize - 1)],
-          [Math.floor(exp.restoredSize / 2), Math.floor(exp.restoredSize / 2) + 2047],
-          [Math.max(0, exp.restoredSize - 2048), exp.restoredSize - 1],
-        ];
-        for (const [rs, re] of probes) {
-          const rr = await rangeGet(port, `/api/v1/archives/${corrupt.archiveId}/versions/${vid}/content`, rs, re);
-          check(rr.status === 206 && rr.body.equals(oracle.slice(rs, re + 1)),
-            `isolated good branch v${vid} range [${rs},${re}] exact despite corrupted neighbours`);
-        }
-      }
-      // The headline isolation case: v5 descends directly from good v1 while
-      // v3 (corrupt) and v4 (blocked) sit immediately before it in the stream.
-      const v5region = await rangeGet(port, `/api/v1/archives/${corrupt.archiveId}/versions/5/content`, 1000, 1511);
-      check(v5region.status === 206 && v5region.body.equals(corrupt.contentByVersion.get(5)!.slice(1000, 1512)),
-        'headline isolation: branch v5 from good ancestor v1 reads its replaced region correctly');
+      check(s?.recordCount === plans.big.expectations.length && s?.readable === want.readable,
+        `inst-big all ${want.readable} versions verified readable under RSS gate`, s);
     });
 
-    // ---- Phase 5: mid-last-record truncation + real socket abort ----------
-    await phase('upload truncated-tail archive and a live connection abort', async () => {
-      const up = await uploadChunks(port, trunc.archiveId, trunc.chunks);
-      check(up.status === 200, 'truncated-tail upload processed', up.status);
-      const v1 = await getJson(port, `/api/v1/archives/${trunc.archiveId}/versions/1`);
-      const v2 = await getJson(port, `/api/v1/archives/${trunc.archiveId}/versions/2`);
-      check(v1?.version?.status === 'readable', 'trunc archive: earlier v1 stays readable', v1?.version?.status);
-      check(v2?.version?.status === 'corrupt' && v2.version.reason === 'RECORD_TRUNCATED',
-        'trunc archive: cut last record recorded corrupt/RECORD_TRUNCATED', v2?.version);
-      const r1 = await rangeGet(port, `/api/v1/archives/${trunc.archiveId}/versions/1/content`, 0, 4095);
-      check(r1.status === 206 && r1.body.equals(trunc.contentByVersion.get(1)!.slice(0, 4096)),
-        'trunc archive: preserved v1 range read exact');
-      const r2 = await httpRequest(port, 'GET', `/api/v1/archives/${trunc.archiveId}/versions/2/content`);
-      check(r2.status === 409, 'trunc archive: incomplete v2 content is unreadable', r2.status);
-
-      await abortMidUpload(port);
-      await pauseAndResume(port, pause);
+    await phase('upload off-by-one corruption topology', async () => {
+      const up = await uploadChunks(port1, BAD_ARCHIVE_ID, plans.bad.chunks);
+      check(up.status === 200, 'inst-offbyone upload HTTP 200 (per-version faults reported)', up.status);
+      const want = countStatuses(plans.bad);
+      const s = up.report?.summary;
+      check(s?.recordCount === plans.bad.expectations.length, `bad archive recordCount=${plans.bad.expectations.length}`, s);
+      check(s?.readable === want.readable && s?.corrupt === want.corrupt && s?.blocked === want.blocked,
+        `bad archive counts readable=${want.readable} corrupt=${want.corrupt} blocked=${want.blocked} (got ${JSON.stringify({ r: s?.readable, c: s?.corrupt, b: s?.blocked })})`, s);
+      const v5rec = up.report?.records?.find((r: any) => r.versionId === 5);
+      check(v5rec?.status === 'corrupt' && v5rec?.reason === 'RESTORED_SIZE_MISMATCH',
+        'upload report flags v5 (the +1 last edit) corrupt/RESTORED_SIZE_MISMATCH', v5rec);
+      const v6rec = up.report?.records?.find((r: any) => r.versionId === 6);
+      check(v6rec?.status === 'blocked' && v6rec?.blockedBy?.versionId === 5,
+        'upload report flags v6 child blockedBy v5', v6rec);
     });
 
-    // ---- Phase 6: restart persistence --------------------------------------
-    await phase('restart service process and re-verify persisted state', async () => {
-      await stopServer(server);
-      server = null;
-      restarted = await startServer(DATA_DIR);
-      const p2 = restarted.port;
-      log(`service restarted on port ${p2} with the same data dir`);
+    await phase('full CRC + range comparison for all versions (run-1)', async () => {
+      await verifyPlan(port1, plans.small, 'run1-small');
+      await verifyPlan(port1, plans.big, 'run1-big');
+      await verifyPlan(port1, plans.bad, 'run1-bad');
+      await assertOffByOne(port1, plans.bad, 'run1');
+    });
 
-      const health2 = await getJson(p2, '/health');
-      check(health2?.status === 'ok', 'restarted service healthy');
+    await phase('storage budget + spool artifacts', async () => {
+      await checkStorageAndSpools(port1, plans);
+    });
 
-      const list = await getJson(p2, '/api/v1/archives');
-      const ids = (list?.archives ?? []).map((a: any) => a.id);
-      for (const id of ['replay-good', 'replay-corrupt', 'replay-trunc', 'replay-abort', 'replay-pause']) {
-        check(ids.includes(id), `archive ${id} still listed after restart (original archive no longer present)`, ids);
+    const health1b = await getJson(port1, '/health');
+    check((health1b?.peakRssBytes ?? 0) <= SERVICE_RSS_LIMIT_BYTES,
+      `run-1 health self-reported peak ${((health1b?.peakRssBytes ?? 0) / MIB).toFixed(1)} MiB <= 160 MiB`,
+      health1b?.peakRssBytes);
+    assertRssLimit(svc1, 'run-1');
+
+    // ---- Restart with the same data directory ----------------------------
+    await phase('restart service process and re-verify consistency', async () => {
+      await svc1.stop();
+      const svc2 = await startService(DATA_DIR, 'run-2');
+      handles.push(svc2);
+      const port2 = svc2.port;
+
+      const health2 = await getJson(port2, '/health');
+      check(health2?.status === 'ok', 'run-2 (restarted) /health ok');
+
+      const list = await getJson(port2, '/api/v1/archives');
+      const ids: string[] = (list?.archives ?? []).map((a: any) => a.id);
+      for (const id of [SMALL_ARCHIVE_ID, BIG_ARCHIVE_ID, BAD_ARCHIVE_ID]) {
+        check(ids.includes(id), `archive ${id} still listed after restart (original archives not retained)`, ids);
       }
 
-      const goodDetail = await getJson(p2, `/api/v1/archives/replay-good`);
-      check(goodDetail?.versions?.length === 25 && goodDetail.versions.every((v: any) => v.status === 'readable'),
-        'good archive: all 25 versions readable after restart');
-      const dl1 = await downloadCrc(p2, '/api/v1/archives/replay-good/versions/1/content');
-      check(dl1.status === 200 && dl1.crc === good.expectations[0].contentCrc! >>> 0,
-        'good v1 full CRC after restart matches', dl1.crc?.toString(16));
-      const deep = await rangeGet(p2, '/api/v1/archives/replay-good/versions/25/content', 0, 4095);
-      check(deep.status === 206 && deep.body.equals(good.contentByVersion.get(25)!.slice(0, 4096)),
-        'deep chain v25 range after restart exact');
+      // Matrix + all range probes again; full CRC for the cheap class-1 set
+      // and the large insert/terminal versions of the two big archives.
+      await verifyPlan(port2, plans.small, 'run2-small');
+      await verifyPlan(port2, plans.big, 'run2-big', { fullCrcOnly: new Set([2, 8]) });
+      await verifyPlan(port2, plans.bad, 'run2-bad', { fullCrcOnly: new Set([2, 9]) });
+      await assertOffByOne(port2, plans.bad, 'run2');
 
-      const v4 = await httpRequest(p2, 'GET', '/api/v1/archives/replay-corrupt/versions/4/content');
-      const v4json = JSON.parse(v4.body.toString('utf8'));
-      check(v4.status === 409 && v4json.error?.status === 'blocked' && v4json.error?.rootCause?.versionId === 3,
-        'corrupt/blocked classification survives restart', v4json.error);
-      const v5 = await rangeGet(p2, '/api/v1/archives/replay-corrupt/versions/5/content', 1000, 1511);
-      check(v5.status === 206 && v5.body.equals(corrupt.contentByVersion.get(5)!.slice(1000, 1512)),
-        'good branch v5 range survives restart and stays exact');
-      const v3 = await httpRequest(p2, 'GET', '/api/v1/archives/replay-corrupt/versions/3/content');
-      check(v3.status === 409 && JSON.parse(v3.body.toString()).error?.reason === 'COMPRESSED_DATA_TRUNCATED',
-        'corrupt reason survives restart');
+      // Explicit restart consistency spot checks on the deepest bytes.
+      const deepBig = await rangeGet(port2, `/api/v1/archives/${BIG_ARCHIVE_ID}/versions/8/content`,
+        ORIGINAL_BYTES + 128 * MIB, ORIGINAL_BYTES + 128 * MIB + 4095);
+      check(deepBig.status === 206
+        && deepBig.body.equals(plans.big.oracle.get(8)!.slice(ORIGINAL_BYTES + 128 * MIB, ORIGINAL_BYTES + 128 * MIB + 4096)),
+        'after restart: inst-big v8 deep 128 MiB window exact');
+      const deepSide = await rangeGet(port2, `/api/v1/archives/${BAD_ARCHIVE_ID}/versions/9/content`,
+        ORIGINAL_BYTES + 150 * MIB, ORIGINAL_BYTES + 150 * MIB + 4095);
+      check(deepSide.status === 206
+        && deepSide.body.equals(plans.bad.oracle.get(9)!.slice(ORIGINAL_BYTES + 150 * MIB, ORIGINAL_BYTES + 150 * MIB + 4096)),
+        'after restart: intact side branch v9 deep window exact');
 
-      const t1 = await rangeGet(p2, '/api/v1/archives/replay-trunc/versions/1/content', 0, 2047);
-      check(t1.status === 206 && t1.body.equals(trunc.contentByVersion.get(1)!.slice(0, 2048)),
-        'trunc archive v1 content survives restart');
-      const t2 = await getJson(p2, '/api/v1/archives/replay-trunc/versions/2');
-      check(t2?.version?.status === 'corrupt' && t2.version.reason === 'RECORD_TRUNCATED',
-        'trunc archive unreadable status survives restart');
-
-      const st = await getJson(p2, '/api/v1/archives/replay-good/storage');
-      check(st.logicalBytes <= STORAGE_LIMIT_BYTES,
-        `storage cap still satisfied after restart: ${(st.logicalBytes / 1024 / 1024).toFixed(2)} MiB`);
-
-      // The data directory contains only service-retained state (no uploaded
-      // original archive file is needed or kept).
-      const top = fs.readdirSync(DATA_DIR);
-      check(top.length === 1 && top[0] === 'archives', `data dir layout is archives-only (got ${top.join(',')})`);
+      const health2b = await getJson(port2, '/health');
+      check((health2b?.peakRssBytes ?? 0) <= SERVICE_RSS_LIMIT_BYTES,
+        `run-2 health self-reported peak ${((health2b?.peakRssBytes ?? 0) / MIB).toFixed(1)} MiB <= 160 MiB`,
+        health2b?.peakRssBytes);
+      assertRssLimit(svc2, 'run-2');
     });
   } catch (err) {
     failures.push(`replay harness exception: ${(err as Error).stack ?? err}`);
     console.error('\nREPLAY HARNESS ERROR:', err);
   } finally {
-    await stopServer(restarted);
-    await stopServer(server);
+    for (const h of [...handles].reverse()) {
+      await h.stop().catch(() => undefined);
+    }
   }
 
   const totalMs = elapsed();
   console.log(`\n------------------------------------------------------------`);
   console.log(`assertions passed: ${passCount}, failed: ${failures.length}`);
-  console.log(`total replay wall time: ${(totalMs / 1000).toFixed(2)}s (budget ${DEADLINE_MS / 1000}s)`);
-  if (totalMs > BUDGET_WARN_MS) {
-    failures.push(`replay took ${totalMs}ms, approaching/exceeding the 80s budget`);
+  console.log(`replay wall time: ${(totalMs / 1000).toFixed(2)}s (budget ${REPLAY_BUDGET_MS / 1000}s)`);
+  if (totalMs > REPLAY_BUDGET_MS) {
+    failures.push(`replay took ${totalMs}ms, exceeding the ${REPLAY_BUDGET_MS}ms budget`);
   }
   if (failures.length > 0) {
     console.log('\nREPLAY_FAILED');
     for (const f of failures) console.log(`  - ${f}`);
     return 1;
   }
-  console.log('REPLAY_OK — full readback, corruption isolation, restart persistence and 384 MiB cap all verified');
+  console.log('REPLAY_OK — two instrument archive classes verified ( <4MiB compressed deltas; 192MiB single insert + later edits),');
+  console.log('           off-by-one v5 corrupt / v6 blocked / v7-v9 side branch readable, restart consistent,');
+  console.log('           both service incarnations peak RSS <= 160 MiB and the run stayed within 80s.');
   return 0;
 }
 

@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .replay-data/
+.instrument-data/
 data/
 *.log
 npm-debug.log*

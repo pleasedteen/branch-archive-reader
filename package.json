@@ -12,9 +12,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server.js",
     "replay": "node dist/replay.js",
-    "replay:ts": "node src/replay.ts",
+    "replay:legacy": "node dist/replay-legacy.js",
     "cli": "node dist/cli.js",
-    "clean": "rm -rf dist .replay-data"
+    "clean": "rm -rf dist .replay-data .instrument-data data"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

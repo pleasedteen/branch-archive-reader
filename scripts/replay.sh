@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# One-command full-vs-corrupt comparison replay.
+# One-command comparison replay for the instrument archive task:
+#   two archive classes (1 MiB original + <4 MiB compressed deltas;
+#   1 MiB original + a single 192 MiB INSERT followed by edits),
+#   the exact off-by-one last-edit corruption topology, restart
+#   consistency, and the per-incarnation 160 MiB service RSS gate.
+#
 # Dependency install is intentionally outside this script's measured budget:
-#   npm install        # once (TypeScript devDependency; the service itself has
-#                      # zero runtime dependencies)
+#   npm install        # once (TypeScript devDependency; the service itself
+#                      # has zero runtime dependencies)
 #   ./scripts/replay.sh
 set -euo pipefail
 
@@ -17,5 +22,5 @@ fi
 echo "[replay] compiling TypeScript -> dist/"
 npm run build
 
-echo "[replay] running comparison replay (budget 80s)"
+echo "[replay] running instrument comparison replay (budget 80s, RSS <= 160 MiB)"
 exec node dist/replay.js "$@"

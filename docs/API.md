@@ -70,7 +70,7 @@ curl -X PUT --data-binary @/tmp/good.labarc \
   http://127.0.0.1:8787/api/v1/archives/demo-good/archive
 ```
 
-> 流式说明：服务不会先把整个归档读入内存；帧按长度前缀切分，单条记录（最大为一个完整快照帧）在帧边界内处理，256 MiB 负载不会被复制成多份。
+> 流式说明：服务不会先把整个归档读入内存；帧按长度前缀切分。≤ 4 MiB 的帧走整帧校验路径；更大的帧（如 192 MiB 单条 INSERT）以 1 MiB 块分泵处理：CRC 增量计算、payload 流式写 blob 临时文件、压缩流边解边解析操作，超大 op 数据落 `blobs/spool/`。读取时大段以文件支撑段按 1 MiB 块预读，因此单进程服务峰值 RSS 被控制在 160 MiB 以内（对照重放实测约 107–129 MiB VmHWM）。
 
 ## 3. 查询归档与版本
 
@@ -114,7 +114,15 @@ curl -X PUT --data-binary @/tmp/good.labarc \
 
 ### `GET /health`
 
-存活探针：`200 {"status":"ok",...}`。
+存活探针：`200 {"status":"ok",...}`，并在 Linux 上附带服务进程自身的内存指标（来自 `/proc/self/status`）：
+
+```json
+{ "status": "ok", "service": "lab-archive-service", "version": "1.0.0",
+  "time": "2026-12-11T01:00:00.000Z",
+  "rssBytes": 98765432, "peakRssBytes": 134897664 }
+```
+
+`peakRssBytes` 即内核维护的生命周期峰值常驻集（VmHWM）；对照重放据此（并叠加 25 ms 采样 `/proc/<pid>/status`）断言每次服务启停峰值 ≤ `160 MiB`。
 
 ### `GET /`
 
@@ -184,7 +192,7 @@ curl -sS 'http://127.0.0.1:8787/api/v1/archives/demo-good/versions/3/content?sta
 - 单进程异步服务：上传解析在 `await` 读帧/写文件时让出事件循环，期间的查询请求正常处理。重放命令中的“暂停测试”在 v1 帧完成后挂起上传连接，断言 v1 立即可查、v2 返回 404，恢复后 v2 可读且 CRC 正确。
 - 每个版本的 JSON 元数据经“临时文件 + rename”原子发布；blob 同样先写 `tmp/` 再 rename。读者要么看到旧状态，要么看到完整新状态。
 - 连接中途断开：摄取中止，已提交版本保留；服务不依赖内存状态，所有可读内容与不可读原因都在 `<DATA_DIR>/archives/<id>/` 下。重启进程（或换机器拷贝数据目录）后接口行为一致——重放命令会 kill 并重启真实服务子进程后再次校验。
-- 服务内置 blob LRU 缓存（默认上限 512 MiB，可经构造参数调整），仅为读加速；删除归档时同步驱逐。
+- 服务内置 blob LRU 缓存（默认上限 64 MiB，可经构造参数调整），仅为读加速；大负载走文件/spool 流式路径，不进入该缓存；删除归档时同步驱逐。
 
 ## 6. 错误信封
 

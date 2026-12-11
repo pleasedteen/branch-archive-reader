@@ -21,6 +21,7 @@ import { Store } from './store';
 import { ingestArchive } from './ingest';
 import { restoreVersion, VersionNotFoundError, VersionUnreadableError, resolveBlockedRootCause } from './content';
 import { isValidArchiveId } from './format';
+import { selfRssReport } from './rss';
 
 export const SERVICE_VERSION = '1.0.0';
 export const MIB = 1024 * 1024;
@@ -241,7 +242,13 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
   }
 
   if (method === 'GET' && url.pathname === '/health') {
-    json(res, 200, { status: 'ok', service: 'lab-archive-service', version: SERVICE_VERSION, time: new Date().toISOString() });
+    json(res, 200, {
+      status: 'ok',
+      service: 'lab-archive-service',
+      version: SERVICE_VERSION,
+      time: new Date().toISOString(),
+      ...selfRssReport(),
+    });
     return;
   }
 

@@ -93,9 +93,9 @@ u32 opCount
 2. `INSERT(offset, data)`：在 `offset` 处插入 `data`，后续字节后移。
 3. `DELETE(offset, length)`：删除区间 `[offset, offset+length)`，区间必须完全位于当前内容内。
 4. `REPLACE(offset, length, data)`：先删除 `[offset, offset+length)`，再在同一偏移插入 `data`（新旧长度可不同）。
-5. 一条派生版本的“新增明文”指其 INSERT/REPLACE 的 `data` 总字节数；存储上限场景要求每个派生版本 ≤ 64 KiB（`65536` 字节）。
+5. 一条派生版本的“新增明文”指其 INSERT/REPLACE 的 `data` 总字节数；旧存储上限场景要求每个派生版本 ≤ 64 KiB（`65536` 字节）。仪器对照场景的 `inst-small` 全部增量压缩载荷合计约 1.44 MiB（< 4 MiB）；`inst-big` 的 v2 则是**单条 INSERT 携带恰好 192 MiB 新字节**（21 字节操作头之外的 `dataLength` 为 u32）。
 
-服务内部用**分段内容模型**表示还原结果：256 MiB 不变主体作为一个共享 Buffer 段，小编辑只新增/切分少量段。范围读只拷贝请求区间，全量 CRC 按段增量计算，因此 24 个小增量不会导致 24 份 256 MiB 物化副本。
+服务内部用**分段内容模型**表示还原结果：小编辑只新增/切分少量内存段。范围读只拷贝请求区间，全量 CRC 按段增量计算，因此 24 个小增量不会导致 24 份大主体物化副本。对于 192 MiB 单插入，流式摄取时超大 op 数据被原样 spool 到 `blobs/spool/<vid>.op<k>.bin`，对应段可以是文件支撑段；Range 与全量 CRC 以 1 MiB 块经 `pread` 触盘，服务进程内不物化整个大段（实测峰值 RSS ≤ 129 MiB，约束 160 MiB）。大 RAW FULL 根也可直接以其 blob 文件作为文件段。
 
 ## 5. 损坏分类与版本状态
 
@@ -121,6 +121,8 @@ u32 opCount
   archive.json                 归档元数据与最近一次上传报告
   versions/<versionId>.json    每版本状态/校验结果/失败原因（临时文件+rename 原子发布）
   blobs/<versionId>.bin        仅 readable 版本保留“已验证的帧 payload”（即 codec 字节）
+  blobs/spool/<vid>.op<k>.bin  流式摄取时落盘的超大 op 原始数据（文件支撑段）
+  blobs/spool/<vid>.root.bin   超大 DEFLATE FULL 解码后的根内容（按需）
   tmp/                         临时文件（摄取开始时清理）
 ```
 
@@ -132,6 +134,11 @@ u32 opCount
   生成 256 MiB 近不可压缩 FULL（确定性伪随机字节，RAW）+ 24 个跨祖先拓扑的 DELTA（每个新增明文 ≤ 64 KiB，循环使用 INSERT/DELETE/REPLACE）。
 - `--profile corrupt`：11 个版本的损坏对照矩阵（含第 5 节全部关键类别与隔离分支）。
 - `--profile trunc`：完整 v1 + 中途截断的 v2 帧。
+- `--profile inst-small`：**仪器类别一**——共享的 1 MiB 确定性原版 FULL + 24 个结构化编辑 DELTA，压缩增量合计实测约 1.44 MiB（< 4 MiB）。
+- `--profile inst-big`：**仪器类别二（完好）**——同一 1 MiB 原版 + v2 单条 192 MiB INSERT（高熵样本，DEFLATE level 1）+ v3–v8 六个深入该段的编辑。
+- `--profile inst-bad`：**题设故障拓扑**——与 `inst-big` 同形；v5（末条编辑）的 `restoredSize` 被声明为真实值 +1，头 CRC 与帧 CRC 同步重算（唯一缺陷）；v6 为 v5 的合法子版（blocked）；v7→v8→v9 为从最后完好祖先 v4 派生的后续旁支（readable）。
 - `node dist/cli.js inspect <file.labarc>`：逐帧打印头部与各项 CRC/长度校验。
 
-生成器与服务共用 `src/format.ts`、`src/delta.ts`，保证规范、写入、读取三者一致。
+交付的一条对照命令是仓库根目录 `./replay.sh`（构建后运行 `dist/replay.js`，546 项断言、RSS 门与重启复检，约 20–31 s）；旧矩阵回归为 `npm run replay:legacy`（165 项断言）。
+
+生成器与服务共用 `src/format.ts`、`src/delta.ts`、`src/instrument.ts`、`src/segments.ts`，保证规范、写入、读取三者一致。

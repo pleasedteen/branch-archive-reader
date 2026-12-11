@@ -22,18 +22,26 @@ import {
   parseRecordHeader,
 } from './format';
 import { buildCorruptArchive, buildGoodArchive, buildTruncatedTailArchive } from './builder';
+import {
+  buildSmallInstrumentPlan,
+  buildBigInstrumentPlan,
+  buildOffByOnePlan,
+} from './instrument';
 
 function usage(): void {
   console.log(`labarc — LABARC/1 archive tool
 
 Usage:
-  node dist/cli.js create --profile <good|corrupt|trunc> --out <file>
+  node dist/cli.js create --profile <good|corrupt|trunc|inst-small|inst-big|inst-bad> --out <file>
   node dist/cli.js inspect <file>
 
 Profiles:
-  good     256 MiB near-incompressible FULL + 24 derived versions (<=64 KiB new each)
-  corrupt  corruption isolation matrix (truncated deflate / bad checksums / size mismatch)
-  trunc    one good version plus a record cut mid-frame
+  good         256 MiB near-incompressible FULL + 24 derived versions (<=64 KiB new each)
+  corrupt      corruption isolation matrix (truncated deflate / bad checksums / size mismatch)
+  trunc        one good version plus a record cut mid-frame
+  inst-small   1 MiB original + 24 edits; aggregate compressed deltas < 4 MiB
+  inst-big     1 MiB original + one 192 MiB INSERT + six later edits into that segment
+  inst-bad     inst-big topology with the last edit declaring restoredSize = actual + 1
 `);
 }
 
@@ -65,9 +73,15 @@ async function cmdCreate(args: string[]): Promise<number> {
       ? buildCorruptArchive()
       : profile === 'trunc'
         ? buildTruncatedTailArchive()
-        : null;
+        : profile === 'inst-small'
+          ? buildSmallInstrumentPlan()
+          : profile === 'inst-big'
+            ? buildBigInstrumentPlan()
+            : profile === 'inst-bad'
+              ? buildOffByOnePlan()
+              : null;
   if (!built) {
-    console.error(`error: unknown profile '${profile}' (want good|corrupt|trunc)`);
+    console.error(`error: unknown profile '${profile}' (want good|corrupt|trunc|inst-small|inst-big|inst-bad)`);
     return 2;
   }
   const total = built.chunks.reduce((a, c) => a + c.length, 0);
