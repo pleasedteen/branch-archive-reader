@@ -109,9 +109,11 @@ u32 opCount
 
 关键隔离保证：
 
-- 记录按帧边界独立解析；一条 `corrupt` 记录之后、从**完好祖先**派生的分支（parent 指向更早的 readable 版本）照常验证、读取。
+- 记录按帧边界独立解析；一条 `corrupt` 记录之后、从**完好祖先**派生的分支（parent 指向更早的 readable 版本）照常验证、读取。**离线 inspect 与服务上传共用同一套帧走查与判定核心（`src/verify.ts`），因此两个入口对每个版本给出完全一致的结论。**
 - 父版本为 `corrupt` 时，其子 DELTA 标记 `blocked`，与版本自身损坏明确区分；父链继续向上的 `blocked` 会把根因传递到最初的 `corrupt` 版本。
 - 上传在最后一条记录中途断开：此前已提交的 readable/corrupt 版本均保留；能识别 versionId 的半截记录记为 `corrupt/RECORD_TRUNCATED`，否则计入上传报告的 `malformed`。
+- **压缩流未结束（如裸 deflate 缺少结束块）只影响该记录本身：其外层帧（长度前缀、帧 CRC、payload CRC）仍可全部通过，inspect 不会因为外层校验通过就误判为可读——它会继续做 inflate、还原大小与内容 CRC 校验，最终给出 `COMPRESSED_DATA_TRUNCATED`。**
+- 坏记录之后流中仍有完好帧时（例如一条记录被截断但其后还有从可读祖先派生的旁支），只要帧边界仍可定位，走查器会继续处理后续帧；缺尾记录之后的完好旁支仍能按字节范围读回。
 - 所有状态写入服务数据目录的 JSON 文件，重启后依然可查询。
 
 ## 6. 存储布局（服务端实现约定）
@@ -132,6 +134,6 @@ u32 opCount
   生成 256 MiB 近不可压缩 FULL（确定性伪随机字节，RAW）+ 24 个跨祖先拓扑的 DELTA（每个新增明文 ≤ 64 KiB，循环使用 INSERT/DELETE/REPLACE）。
 - `--profile corrupt`：11 个版本的损坏对照矩阵（含第 5 节全部关键类别与隔离分支）。
 - `--profile trunc`：完整 v1 + 中途截断的 v2 帧。
-- `node dist/cli.js inspect <file.labarc>`：逐帧打印头部与各项 CRC/长度校验。
+- `node dist/cli.js inspect [--json] <file.labarc>`：**流式**逐帧校验（不会把整个归档读入内存，256 MiB 完整版的峰值 RSS 约 106 MiB）。它与服务上传走同一个验证核心，逐条给出 `readable/corrupt/blocked` 及原因码，并实际做 inflate（含截断检测）、父链还原与内容 CRC 校验，因此输出与上传后查询到的逐版本结论一致；`--json` 输出机读结果。
 
 生成器与服务共用 `src/format.ts`、`src/delta.ts`，保证规范、写入、读取三者一致。

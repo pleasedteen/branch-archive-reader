@@ -370,8 +370,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       let restored;
       try {
         restored = await restoreVersion(store, archiveId, versionId);
-      } catch (err) {
-        if (err instanceof VersionNotFoundError) {
+      } catch (err) {        if (err instanceof VersionNotFoundError) {
           errorJson(res, 404, 'VERSION_NOT_FOUND', err.message);
           return;
         }
@@ -392,7 +391,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         throw err;
       }
 
-      const { meta, content } = restored;
+      const { meta, content, reader } = restored;
       const decision = resolveRange(req, url, meta.restoredSize);
       const baseHeaders: Record<string, string> = {
         'Content-Type': 'application/octet-stream',
@@ -423,7 +422,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
           res.end();
           return;
         }
-        await writeRangeToResponse(res, (s, e) => content.writeRange(res, s, e + 1), 0, meta.restoredSize - 1);
+        await writeRangeToResponse(res, (s, e) => content.writeRange(res, s, e + 1, reader), 0, meta.restoredSize - 1);
         res.end();
         return;
       }
@@ -438,7 +437,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         res.end();
         return;
       }
-      await writeRangeToResponse(res, (s, e) => content.writeRange(res, s, e + 1), start, end);
+      await writeRangeToResponse(res, (s, e) => content.writeRange(res, s, e + 1, reader), start, end);
       res.end();
       return;
     }

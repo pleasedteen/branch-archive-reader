@@ -10,10 +10,17 @@
  * Version JSON files are published with temp-file + rename so a reader never
  * observes a half-written record. All state is plain files; a service restart
  * simply re-reads them.
+ *
+ * Memory discipline: blob payloads are streamed to a tmp file and renamed in
+ * (never held whole in a write buffer beyond the bounded network read chunk),
+ * and random reads go through a small LRU pool of open file handles with
+ * bounded pread-style buffers — no blob bytes are cached whole. This keeps
+ * peak RSS well below the size of the 256 MiB FULL snapshot.
  */
 import fs from 'node:fs/promises';
 import fssync from 'node:fs';
 import path from 'node:path';
+import type { FileRangeReader } from './delta';
 import type { RecordStatus, ReasonCode } from './format';
 
 export interface BlockedBy {
@@ -80,17 +87,47 @@ export interface StorageStats {
   files: FileEntry[];
 }
 
+/** Random-access handle to one blob, usable as a delta.ts FileRangeReader. */
+export interface BlobHandle extends FileRangeReader {
+  fileId: string;
+  size: number;
+  close(): Promise<void>;
+}
+
 const JSON_SUFFIX = '.json';
+
+const MAX_OPEN_HANDLES = 16;
+
+class FileBlobHandle implements BlobHandle {
+  constructor(
+    public readonly fileId: string,
+    private readonly fh: fssync.promises.FileHandle,
+    public readonly size: number,
+  ) {}
+
+  async read(position: number, length: number): Promise<Buffer> {
+    const buf = Buffer.allocUnsafe(length);
+    let total = 0;
+    while (total < length) {
+      const { bytesRead } = await this.fh.read(buf, total, length - total, position + total);
+      if (bytesRead <= 0) throw new Error(`unexpected EOF reading ${this.fileId} at ${position + total}`);
+      total += bytesRead;
+    }
+    return buf;
+  }
+
+  async close(): Promise<void> {
+    await this.fh.close();
+  }
+}
 
 export class Store {
   readonly rootDir: string;
-  private readonly blobCache = new Map<string, { buf: Buffer; size: number }>();
-  private cachedBytes = 0;
-  private readonly maxCacheBytes: number;
+  /** LRU pool of open random-access blob handles; payload bytes are never cached whole. */
+  private readonly handlePool = new Map<string, { handle: BlobHandle; size: number }>();
 
-  constructor(rootDir: string, maxCacheBytes = 512 * 1024 * 1024) {
+  constructor(rootDir: string) {
     this.rootDir = path.resolve(rootDir);
-    this.maxCacheBytes = maxCacheBytes;
   }
 
   archiveDir(archiveId: string): string {
@@ -119,6 +156,18 @@ export class Store {
 
   blobPath(archiveId: string, versionId: number): string {
     return path.join(this.blobsDir(archiveId), `${versionId}.bin`);
+  }
+
+  blobFileId(archiveId: string, versionId: number): string {
+    return path.join(this.archiveDir(archiveId), this.blobRelativePath(versionId));
+  }
+
+  private blobRelativePath(versionId: number): string {
+    return path.join('blobs', `${versionId}.bin`);
+  }
+
+  tmpPayloadPath(archiveId: string, versionId: number): string {
+    return path.join(this.tmpDir(archiveId), `v${versionId}.${process.pid}.${Date.now()}.tmp`);
   }
 
   async ensureLayout(archiveId: string): Promise<void> {
@@ -206,55 +255,55 @@ export class Store {
     await this.atomicWriteJson(this.versionMetaPath(meta.archiveId, meta.versionId), meta);
   }
 
-  /** Persist a verified payload blob atomically. */
-  async writeBlob(archiveId: string, versionId: number, payload: Buffer): Promise<string> {
-    await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
+  /** Open a write stream for streaming a (potentially 256 MiB) payload to tmp. */
+  async openPayloadWriter(tmpPath: string): Promise<fssync.WriteStream> {
+    await fs.mkdir(path.dirname(tmpPath), { recursive: true });
+    return fssync.createWriteStream(tmpPath, { flags: 'w' });
+  }
+
+  /** Promote a fully verified tmp payload to its final blob path atomically. */
+  async commitPayload(archiveId: string, versionId: number, tmpPath: string): Promise<string> {
     const finalPath = this.blobPath(archiveId, versionId);
-    const tmpPath = path.join(this.tmpDir(archiveId), `v${versionId}.${process.pid}.${Date.now()}.tmp`);
-    await fs.writeFile(tmpPath, payload);
     await fs.rename(tmpPath, finalPath);
-    this.blobCache.set(this.cacheKey(archiveId, versionId), { buf: payload, size: payload.length });
-    this.cachedBytes += payload.length;
-    this.evictCache();
     return path.relative(this.archiveDir(archiveId), finalPath);
   }
 
-  async readBlob(archiveId: string, versionId: number): Promise<Buffer> {
-    const key = this.cacheKey(archiveId, versionId);
-    const cached = this.blobCache.get(key);
-    if (cached) return cached.buf;
-    const buf = await fs.readFile(this.blobPath(archiveId, versionId));
-    this.blobCache.set(key, { buf, size: buf.length });
-    this.cachedBytes += buf.length;
-    this.evictCache();
-    return buf;
+  /** Open a random-access handle from the LRU file-handle pool. */
+  async openBlob(archiveId: string, versionId: number): Promise<BlobHandle> {
+    const key = this.blobFileId(archiveId, versionId);
+    const pooled = this.handlePool.get(key);
+    if (pooled) {
+      // Refresh LRU recency.
+      this.handlePool.delete(key);
+      this.handlePool.set(key, pooled);
+      return pooled.handle;
+    }
+    const fullPath = this.blobPath(archiveId, versionId);
+    const st = await fs.stat(fullPath);
+    const fh = await fssync.promises.open(fullPath, 'r');
+    const handle = new FileBlobHandle(key, fh, st.size);
+    this.handlePool.set(key, { handle, size: st.size });
+    await this.evictHandles();
+    return handle;
   }
 
-  private cacheKey(archiveId: string, versionId: number): string {
-    return `${archiveId}\u0000${versionId}`;
-  }
-
-  private evictCache(): void {
-    while (this.cachedBytes > this.maxCacheBytes && this.blobCache.size > 1) {
-      const oldestKey = this.blobCache.keys().next().value;
+  private async evictHandles(): Promise<void> {
+    while (this.handlePool.size > MAX_OPEN_HANDLES) {
+      const oldestKey = this.handlePool.keys().next().value;
       if (oldestKey === undefined) break;
-      const entry = this.blobCache.get(oldestKey);
-      if (!entry) {
-        this.blobCache.delete(oldestKey);
-        continue;
-      }
-      this.blobCache.delete(oldestKey);
-      this.cachedBytes -= entry.size;
+      const entry = this.handlePool.get(oldestKey);
+      this.handlePool.delete(oldestKey);
+      if (entry) await entry.handle.close().catch(() => { /* already closed */ });
     }
   }
 
   evictArchive(archiveId: string): void {
-    const prefix = `${archiveId}\u0000`;
-    for (const key of [...this.blobCache.keys()]) {
+    const prefix = `${this.archiveDir(archiveId)}${path.sep}`;
+    for (const key of [...this.handlePool.keys()]) {
       if (key.startsWith(prefix)) {
-        const entry = this.blobCache.get(key);
-        if (entry) this.cachedBytes -= entry.size;
-        this.blobCache.delete(key);
+        const entry = this.handlePool.get(key);
+        this.handlePool.delete(key);
+        if (entry) void entry.handle.close().catch(() => { /* noop */ });
       }
     }
   }

@@ -5,3 +5,4 @@ data/
 *.log
 npm-debug.log*
 .DS_Store
+/tmp-labc/

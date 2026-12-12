@@ -13,6 +13,7 @@
     "start": "node dist/server.js",
     "replay": "node dist/replay.js",
     "replay:ts": "node src/replay.ts",
+    "gate": "npm run build && node tests/rss-gate.js",
     "cli": "node dist/cli.js",
     "clean": "rm -rf dist .replay-data"
   },

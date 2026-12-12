@@ -309,8 +309,14 @@ async function abortMidUpload(port: number): Promise<void> {
   check(meta.version.status === 'readable', 'abort test: v1 committed readable before disconnect', meta.version.status);
   const r = await rangeGet(port, '/api/v1/archives/replay-abort/versions/1/content', 0, 1023);
   check(r.status === 206 && r.body.equals(tiny.subarray(0, 1024)), 'abort test: v1 range bytes intact', `status=${r.status}`);
-  const v2 = await httpRequest(port, 'GET', '/api/v1/archives/replay-abort/versions/2');
-  check(v2.status === 404, 'abort test: half-sent v2 is not exposed as readable', `status=${v2.status}`);
+  // The half-sent v2 has a recoverable versionId, so per FORMAT.md §5 it is
+  // classified corrupt/RECORD_TRUNCATED — the same verdict an offline inspect
+  // of the identical bytes produces — and its content is refused with 409.
+  const v2 = await waitForVersion(port, 'replay-abort', 2, 8000);
+  check(v2.version.status === 'corrupt' && v2.version.reason === 'RECORD_TRUNCATED',
+    'abort test: half-sent v2 classified corrupt/RECORD_TRUNCATED (consistent with inspect)', v2.version);
+  const v2content = await httpRequest(port, 'GET', '/api/v1/archives/replay-abort/versions/2/content');
+  check(v2content.status === 409, 'abort test: truncated v2 content is unreadable (409)', v2content.status);
 }
 
 async function pauseAndResume(port: number, plan: BuiltArchive): Promise<void> {

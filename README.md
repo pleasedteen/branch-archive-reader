@@ -35,7 +35,24 @@ npm run replay     # 运行 dist/replay.js：自动构建产物已随仓库提�
 6. **kill 并重启服务进程**（同一数据目录），再次校验全部内容、范围与不可读状态；
 7. 打印 `REPLAY_OK` 与 `assertions passed: N, failed: 0`，任一断言失败或超过 80 秒预算则 `REPLAY_FAILED` 并以非零码退出。
 
-最近一次实测（本环境 Node v22.23.4 / aarch64 / 8 核）：**165 项断言全部通过，重放本体约 12.5 s，壳脚本含编译约 13.8 s**。可设置 `LAB_REPLAY_DATA_DIR` 更换数据目录、`REPLAY_VERBOSE=1` 查看服务子进程日志。
+最近一次实测（本环境 Node v22.23.4 / aarch64 / 8 核）：**166 项断言全部通过，重放本体约 12.5 s，壳脚本含编译约 13.8 s**。可设置 `LAB_REPLAY_DATA_DIR` 更换数据目录、`REPLAY_VERBOSE=1` 查看服务子进程日志。
+
+## 跨入口一致性与 192 MiB 内存红线（一条命令）
+
+```bash
+npm run gate        # 先构建，再运行 tests/rss-gate.js（约 30 秒，含 256 MiB 归档生成）
+```
+
+该命令针对一个含 **256 MiB 近不可压缩完整版本 + 小增量 + 压缩流截断记录 + 受父版阻断的子版 + 坏记录之后从可读祖先派生的完好旁支 + 中途截断记录** 的归档，验证：
+
+1. **离线 inspect 与单进程服务逐版本结论完全一致**（`readable` / `corrupt(原因码)` / `blocked`），两者共用 `src/verify.ts` 的同一套帧走查与判定逻辑；
+2. 压缩流未结束时，外层帧校验（长度/帧 CRC/payload CRC）即使全过，inspect 仍继续 inflate 并判 `COMPRESSED_DATA_TRUNCATED`，不会误报可读；
+3. 缺尾/坏记录之后的完好旁支仍按字节范围**精确读回**（query 参数与 `Range` 头两种写法都校验）；
+4. 以内核 `VmHWM`（进程启动到退出的真实 RSS 高水位，采样不会漏过瞬时峰值）测量：
+   - **离线 inspect 启动→退出峰值 RSS ≈ 84–107 MiB < 192 MiB**；
+   - **单进程服务（含流式上传 + 范围读回）启动→退出峰值 RSS ≈ 101–105 MiB < 192 MiB**。
+
+测量脚本在 `tests/`（`rss-hook.js` 记录 `/proc/self/status` 的 `VmHWM`，`build-headline.js` 生成归档与预言，`service-check.js` 起真实服务子进程并比对，`rss-gate.js` 总编排）；所有临时数据写入传入目录（默认 `/tmp/labarc-work`），不落仓库。
 
 ## 启动服务
 
@@ -73,7 +90,11 @@ curl http://127.0.0.1:8787/api/v1/archives/demo-good/storage
 | 需求 | 实现 | 重放覆盖 |
 |---|---|---|
 | TypeScript + Node 本地可启动服务 | `src/server.ts`（`npm start` → `dist/server.js`），零运行时依赖 | 重放以子进程启动真实服务 |
-| HTTP 流式上传 | 长度前缀帧解析 + 暂停模式 `read()` 精确读取，逐记录落盘校验，不全量缓冲归档 | 256 MiB 分块流式 PUT；暂停/中断测试 |
+| HTTP 流式上传 | 长度前缀帧走查 + 带背压的流式字节源（4 MiB 高水位），逐帧 spool 到 tmp 并增量算 CRC，不全量缓冲归档；客户端断开按软 EOF 处理半截帧 | 256 MiB 分块流式 PUT；暂停/中断测试 |
+| 离线 inspect 与上传判定一致 | 两入口共用 `src/verify.ts` 同一套帧走查/CRC/inflate/父链还原/三态判定；inspect 流式读取不全量载入 | `npm run gate` 逐版本比对 inspect 与服务结论 |
+| 压缩流未结束也能识破 | 外层帧校验全过后仍继续 inflate，截断的裸 deflate 抛错映射 `COMPRESSED_DATA_TRUNCATED` | gate 归档 v3；corrupt v3 |
+| 坏记录后完好旁支按范围读回 | 帧按权威 `frameLength` 定界，可定位即继续走查；旁支 parent 指向可读祖先即独立还原 | gate 归档 v5/v6；corrupt v5/v9/v11 |
+| 峰值 RSS ≤ 192 MiB | 256 MiB 主体永不驻留：RAW 根为文件支撑段、按需 pread；blob LRU 仅缓存 < 8 MiB 小负载，写盘走 tmp 流 | `VmHWM` 实测 inspect ≈ 84–107 MiB、服务 ≈ 101–105 MiB |
 | 按版本 + 字节范围读取还原内容 | 父链还原 + 分段内容模型；支持 `Range` 头与 `start/length/end` 查询，200/206/416 | 25 版全量 CRC + 每版 Range 精确比对 |
 | 完整版本 + 任一较早版本派生 | 格式含 `parentId`，拓扑支持任意早祖先；参考归档含 12→3、18→1、19→7、23→12、24→2、25→22 等跨支 | good 档案 24 派生全部读回一致 |
 | 增量插入/删除/替换 | 21 字节定长操作头 + 顺序语义；分段模型零大拷贝应用 | 24 版循环三类操作；损坏矩阵含多操作 |
@@ -100,27 +121,34 @@ curl http://127.0.0.1:8787/api/v1/archives/demo-good/storage
 ├── src/
 │   ├── crc.ts              # CRC-32（原生 zlib.crc32 优先，表驱动兜底，流式）
 │   ├── format.ts           # 魔数/头/帧编解码、压缩、错误码
-│   ├── delta.ts            # 增量操作编码 + SegmentedContent 分段模型
-│   ├── store.ts            # 持久化布局、原子 JSON、blob LRU、逻辑长度统计
-│   ├── content.ts          # 父链还原、不可读分类/根因解析
-│   ├── ingest.ts           # 流式帧读取、逐记录验证与提交
+│   ├── delta.ts            # 增量操作编码 + 内存/文件双支撑 SegmentedContent
+│   ├── verify.ts           # 共享验证核心：流式字节源、帧走查、三态判定（inspect 与上传共用）
+│   ├── store.ts            # 持久化布局、原子 JSON、tmp 流式写盘、blob 句柄池/小负载 LRU
+│   ├── content.ts          # 父链还原（文件支撑根段）、不可读分类/根因解析
+│   ├── ingest.ts           # 流式帧 spool、逐记录验证与提交
 │   ├── server.ts           # HTTP 路由、Range、206/409/416、启动入口
 │   ├── builder.ts          # good/corrupt/trunc/pause 参考归档生成器与预言
-│   ├── replay.ts           # 对照重放编排（165 项断言）
-│   └── cli.ts              # labarc create/inspect 命令行工具
-└── dist/                   # tsc 编译产物（npm run build 生成，已随交付构建）
+│   ├── replay.ts           # 对照重放编排（166 项断言）
+│   └── cli.ts              # labarc create/inspect（流式，含 --json）命令行工具
+├── tests/                  # 跨入口一致性 + 192 MiB RSS 红线门（纯 Node 内置模块）
+│   ├── rss-hook.js         # 退出时记录内核 VmHWM 峰值 RSS
+│   ├── build-headline.js   # 生成 256 MiB + 截断/阻断/旁支归档与字节预言
+│   ├── service-check.js    # 起真实服务：上传、逐版本比对、范围读回、RSS
+│   └── rss-gate.js         # 总编排（npm run gate）
+└── dist/                   # tsc 编译产物（npm run build 生成）
 ```
 
-## 存储设计要点
+## 存储与内存设计要点
 
-朴素实现若为 25 个版本各保存一份 256 MiB 还原结果将达约 6.4 GiB。本服务：
+朴素实现若为 25 个版本各保存一份 256 MiB 还原结果将达约 6.4 GiB，而一次性 `readFile`/`inflate` 整个 256 MiB 帧也会使峰值 RSS 远超 192 MiB。本服务：
 
-1. 每个归档只保留**一个 FULL 的已验证 payload**（近不可压缩数据 RAW/DEFLATE 均约 256 MiB）；
+1. 每个归档只保留**一个 FULL 的已验证 payload**（近不可压缩数据 RAW/DEFLATE 均约 256 MiB）；摄取时帧体流式 spool 到 tmp，校验通过后原子 rename 为 blob，**任何时刻驻留的网络/解压缓冲都只有约 1–4 MiB**；
 2. 每个 DELTA 只保留**压缩后的操作流**（本场景实测最大约 57 KiB）；
-3. 读取时沿父链用分段模型还原：256 MiB 主体始终是同一个共享 Buffer 段，小编辑只切分/插入小段，范围读仅拷贝请求字节；
-4. 元数据为每版本一个小 JSON（原子 rename 发布）。
+3. 读取时沿父链用分段模型还原：**RAW FULL 根是一个指向 blob 文件区间的文件支撑段（file-backed segment），256 MiB 主体永不进入内存**，范围读通过句柄池按需 pread、只拷贝请求字节；小编辑只切分/插入内存小段；
+4. blob 不做整字节内存缓存，只保留一个小型打开句柄 LRU 池（最多 16 个）；DEFLATE 根仅用于小 FULL 场景才整体 inflate；
+5. 元数据为每版本一个小 JSON（原子 rename 发布）。
 
-因此 `replay-good` 目录实测逻辑长度 `268,971,094` 字节（**256.511 MiB**，51 个文件），距离 384 MiB 上限有充足余量。
+因此 `replay-good` 目录实测逻辑长度 `268,971,109` 字节（**256.511 MiB**，51 个文件），距离 384 MiB 上限有充足余量；而含同一 256 MiB 主体的归档，离线 inspect 与单进程服务的启动→退出峰值 RSS 均稳定在 **约 84–107 MiB**，距 192 MiB 红线余量充足。
 
 ## 开发与自检
 
@@ -128,7 +156,8 @@ curl http://127.0.0.1:8787/api/v1/archives/demo-good/storage
 npm run typecheck   # 仅类型检查
 npm run build       # 编译
 npm run replay      # 完整对照重放（退出码 0 即全部通过）
-npm run cli -- inspect /tmp/good.labarc
+npm run gate        # 跨入口一致性 + 192 MiB RSS 红线门
+npm run cli -- inspect [--json] /tmp/good.labarc
 ```
 
 重放脚本本身也是最完整的行为测试：它不依赖任何测试框架，只用 Node 内置 `http`/`net`/`child_process` 与编译后的服务。

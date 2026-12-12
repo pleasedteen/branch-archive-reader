@@ -17,6 +17,13 @@
  *
  * Offsets are evaluated sequentially: a later op sees the buffer produced by
  * the earlier ops of the same delta.
+ *
+ * Segments may be backed by an in-memory Buffer or by a byte range inside a
+ * file (a verified blob). The 256 MiB FULL snapshot therefore never needs to
+ * be resident: splices only create small views onto the same file range and
+ * small inserted op-data buffers. Async accessors (`read*`, `crc32Async`,
+ * `writeRange`) work for both backings; the sync accessors only work for
+ * fully memory-resident content (used by the in-process builders/oracles).
  */
 import { Crc32Hasher } from './crc';
 import { FormatError, REASON } from './format';
@@ -107,7 +114,16 @@ export function decodeOps(buf: Buffer): Op[] {
   return ops;
 }
 
-export interface Segment {
+/** A readable source of bytes for file-backed segments. */
+export interface FileRangeReader {
+  /** Read exactly `length` bytes starting at absolute file offset `position`. */
+  read(position: number, length: number): Promise<Buffer>;
+  /** Release any underlying resource (file handle). Safe to call repeatedly. */
+  close?(): Promise<void>;
+}
+
+export interface MemorySegment {
+  kind: 'memory';
   /** Backing buffer (may be shared). */
   buf: Buffer;
   /** Start offset within buf. */
@@ -115,6 +131,18 @@ export interface Segment {
   /** View length. */
   len: number;
 }
+
+export interface FileSegment {
+  kind: 'file';
+  /** Logical id resolved by the FileRangeReader implementation. */
+  fileId: string;
+  /** Absolute start offset within the file. */
+  fileStart: number;
+  /** View length. */
+  len: number;
+}
+
+export type Segment = MemorySegment | FileSegment;
 
 export interface RangeSpan {
   segmentIndex: number;
@@ -129,8 +157,16 @@ export class SegmentedContent {
 
   static fromBuffer(buf: Buffer): SegmentedContent {
     const c = new SegmentedContent();
-    if (buf.length > 0) c.segments.push({ buf, start: 0, len: buf.length });
+    if (buf.length > 0) c.segments.push({ kind: 'memory', buf, start: 0, len: buf.length });
     c.size = buf.length;
+    return c;
+  }
+
+  /** Root content backed by a byte range of a verified blob file. */
+  static fromFileRange(fileId: string, fileStart: number, len: number): SegmentedContent {
+    const c = new SegmentedContent();
+    if (len > 0) c.segments.push({ kind: 'file', fileId, fileStart, len });
+    c.size = len;
     return c;
   }
 
@@ -155,9 +191,17 @@ export class SegmentedContent {
       if (offset <= acc + s.len) {
         const local = offset - acc;
         if (local === 0 || local === s.len) return;
-        const left: Segment = { buf: s.buf, start: s.start, len: local };
-        const right: Segment = { buf: s.buf, start: s.start + local, len: s.len - local };
-        this.segments.splice(i, 1, left, right);
+        if (s.kind === 'memory') {
+          const left: MemorySegment = { kind: 'memory', buf: s.buf, start: s.start, len: local };
+          const right: MemorySegment = { kind: 'memory', buf: s.buf, start: s.start + local, len: s.len - local };
+          this.segments.splice(i, 1, left, right);
+        } else {
+          const left: FileSegment = { kind: 'file', fileId: s.fileId, fileStart: s.fileStart, len: local };
+          const right: FileSegment = {
+            kind: 'file', fileId: s.fileId, fileStart: s.fileStart + local, len: s.len - local,
+          };
+          this.segments.splice(i, 1, left, right);
+        }
         return;
       }
       acc += s.len;
@@ -174,7 +218,7 @@ export class SegmentedContent {
         this.splitAt(op.offset);
         const i = this.boundaryIndex(op.offset);
         if (op.data.length > 0) {
-          this.segments.splice(i, 0, { buf: op.data, start: 0, len: op.data.length });
+          this.segments.splice(i, 0, { kind: 'memory', buf: op.data, start: 0, len: op.data.length });
         }
         this.size += op.data.length;
       } else if (op.kind === OP_DELETE) {
@@ -206,12 +250,17 @@ export class SegmentedContent {
         this.size -= oldLen;
         const i = this.boundaryIndex(op.offset);
         if (op.data.length > 0) {
-          this.segments.splice(i, 0, { buf: op.data, start: 0, len: op.data.length });
+          this.segments.splice(i, 0, { kind: 'memory', buf: op.data, start: 0, len: op.data.length });
         }
         this.size += op.data.length;
       }
     }
     return this;
+  }
+
+  /** True when every segment is an in-memory Buffer view. */
+  isMemoryResident(): boolean {
+    return this.segments.every((s) => s.kind === 'memory');
   }
 
   /** Return the byte spans covering [start, endExclusive). */
@@ -239,49 +288,114 @@ export class SegmentedContent {
     return spans;
   }
 
-  /** Materialize a range as a fresh Buffer (copies only the requested bytes). */
+  /** Materialize a range as a fresh Buffer (copies only the requested bytes). Memory-backed only. */
   slice(start: number, endExclusive: number): Buffer {
     const spans = this.spans(start, endExclusive);
     if (spans.length === 1) {
       const sp = spans[0];
       const s = this.segments[sp.segmentIndex];
+      if (s.kind !== 'memory') throw new Error('slice() requires memory-resident content; use readRange()');
       return Buffer.from(s.buf.subarray(s.start + sp.localStart, s.start + sp.localStart + sp.length));
     }
     const out = Buffer.alloc(endExclusive - start);
     let written = 0;
     for (const sp of spans) {
       const s = this.segments[sp.segmentIndex];
+      if (s.kind !== 'memory') throw new Error('slice() requires memory-resident content; use readRange()');
       s.buf.copy(out, written, s.start + sp.localStart, s.start + sp.localStart + sp.length);
       written += sp.length;
     }
     return out;
   }
 
-  /** CRC-32 of the whole restored content, segment by segment. */
+  /** Async range materialization for both memory and file-backed content. */
+  async readRange(reader: FileRangeReader | null, start: number, endExclusive: number): Promise<Buffer> {
+    const spans = this.spans(start, endExclusive);
+    const out = Buffer.alloc(endExclusive - start);
+    let written = 0;
+    for (const sp of spans) {
+      const s = this.segments[sp.segmentIndex];
+      if (s.kind === 'memory') {
+        s.buf.copy(out, written, s.start + sp.localStart, s.start + sp.localStart + sp.length);
+      } else {
+        if (!reader) throw new Error('file-backed segment requires a FileRangeReader');
+        const chunk = await reader.read(s.fileStart + sp.localStart, sp.length);
+        chunk.copy(out, written);
+      }
+      written += sp.length;
+    }
+    return out;
+  }
+
+  /** CRC-32 of the whole restored content, segment by segment. Memory-backed only. */
   crc32(): number {
     const hasher = new Crc32Hasher();
     for (const s of this.segments) {
+      if (s.kind !== 'memory') throw new Error('crc32() requires memory-resident content; use crc32Async()');
       hasher.update(s.buf.subarray(s.start, s.start + s.len));
     }
     return hasher.digest();
   }
 
+  /** Streaming CRC-32 over both memory and file-backed segments without loading the root. */
+  async crc32Async(reader: FileRangeReader | null, chunkBytes = 1024 * 1024): Promise<number> {
+    const hasher = new Crc32Hasher();
+    for (const s of this.segments) {
+      if (s.kind === 'memory') {
+        hasher.update(s.buf.subarray(s.start, s.start + s.len));
+      } else {
+        if (!reader) throw new Error('file-backed segment requires a FileRangeReader');
+        let remaining = s.len;
+        let position = s.fileStart;
+        while (remaining > 0) {
+          const n = Math.min(chunkBytes, remaining);
+          const chunk = await reader.read(position, n);
+          hasher.update(chunk);
+          position += n;
+          remaining -= n;
+        }
+      }
+    }
+    return hasher.digest() >>> 0;
+  }
+
   /**
-   * Write [start, endExclusive) to a Writable, honoring backpressure.
-   * Returns when all bytes have been flushed.
+   * Write [start, endExclusive) to a Writable, honoring backpressure. File
+   * segments are read in bounded chunks so a 256 MiB root is never resident.
    */
-  async writeRange(writable: { write(chunk: Buffer): boolean; once(event: 'drain', cb: () => void): unknown }, start: number, endExclusive: number): Promise<void> {
+  async writeRange(
+    writable: { write(chunk: Buffer): boolean; once(event: 'drain', cb: () => void): unknown },
+    start: number,
+    endExclusive: number,
+    reader: FileRangeReader | null = null,
+    chunkBytes = 1024 * 1024,
+  ): Promise<void> {
     const spans = this.spans(start, endExclusive);
-    for (const sp of spans) {
-      const s = this.segments[sp.segmentIndex];
-      const chunk = s.buf.subarray(s.start + sp.localStart, s.start + sp.localStart + sp.length);
+    const writeChunk = async (chunk: Buffer): Promise<void> => {
       if (!writable.write(chunk)) {
         await new Promise<void>((resolve) => writable.once('drain', () => resolve()));
+      }
+    };
+    for (const sp of spans) {
+      const s = this.segments[sp.segmentIndex];
+      if (s.kind === 'memory') {
+        await writeChunk(s.buf.subarray(s.start + sp.localStart, s.start + sp.localStart + sp.length));
+      } else {
+        if (!reader) throw new Error('file-backed segment requires a FileRangeReader');
+        let remaining = sp.length;
+        let position = s.fileStart + sp.localStart;
+        while (remaining > 0) {
+          const n = Math.min(chunkBytes, remaining);
+          const chunk = await reader.read(position, n);
+          await writeChunk(chunk);
+          position += n;
+          remaining -= n;
+        }
       }
     }
   }
 
-  /** Materialize the entire content (mainly for tests / CLI). */
+  /** Materialize the entire content (memory-backed content / tests / CLI). */
   toBuffer(): Buffer {
     return this.slice(0, this.size);
   }

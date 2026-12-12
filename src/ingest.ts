@@ -1,30 +1,43 @@
 /**
  * Streaming archive ingestion.
  *
- * The request byte stream is parsed frame by frame without buffering the whole
- * archive. Each record is fully verified (frame CRC -> payload CRC ->
- * decompression -> restored size -> content CRC -> delta parent chain) before
- * its version metadata is published. Already committed versions stay visible
- * while later records are still streaming or fail.
+ * The request byte stream is parsed frame by frame without ever buffering a
+ * whole frame (and therefore never a 256 MiB payload) in memory. Each record
+ * body is spooled to a tmp file in bounded chunks while the frame and payload
+ * CRCs are accumulated, then verified through the shared core in verify.ts
+ * (the exact same logic the offline inspector uses). Verified payloads are
+ * atomically renamed into blobs/; failed spools are deleted. Already committed
+ * versions stay visible while later records are still streaming or fail, and
+ * good branches after a damaged record keep being processed.
  */
 import type { Readable } from 'node:stream';
-import { crc32 } from './crc';
+import fssync from 'node:fs';
+import fs from 'node:fs/promises';
+import { Crc32Hasher } from './crc';
 import {
   ARCHIVE_HEADER_FIXED_SIZE,
-  FRAME_PREFIX_SIZE,
-  MAX_FRAME_LENGTH,
-  RECORD_HEADER_SIZE,
   REASON,
+  RECORD_HEADER_SIZE,
   TRAILER_SIZE,
-  decompressPayload,
   parseArchiveHeaderFixed,
   parseRecordHeader,
-  FormatError,
   type RecordHeaderFields,
 } from './format';
-import { decodeOps } from './delta';
-import { restoreChain } from './content';
 import type { Store, VersionMeta, IngestSummary } from './store';
+import { StoreRestoreBackend } from './content';
+import {
+  BufferPayloadSource,
+  StreamByteSource,
+  classifyBadHeader,
+  verifyRecord,
+  walkFrames,
+  type ByteSource,
+  type FrameSink,
+  type FrameSinkResult,
+  type PayloadSource,
+  type VerifyServices,
+  type WalkEvent,
+} from './verify';
 
 export interface RecordSummary {
   versionId: number;
@@ -55,342 +68,207 @@ export interface IngestReport {
   summary: IngestSummary;
 }
 
-interface ReadResult {
-  buf: Buffer;
-  /** true when the stream ended before n bytes were available. */
-  eof: boolean;
-}
+const STREAM_CHUNK = 1024 * 1024;
 
-/** Read exactly n bytes from a paused-mode Readable, or the short tail at EOF. */
-export function readExact(stream: Readable, n: number): Promise<ReadResult> {
-  return new Promise((resolve, reject) => {
-    if (n <= 0) {
-      resolve({ buf: Buffer.alloc(0), eof: false });
-      return;
+/** PayloadSource over a spooled tmp file, with bounded random reads. */
+class TmpFilePayloadSource implements PayloadSource {
+  private fh: fssync.promises.FileHandle | null = null;
+  constructor(
+    private readonly tmpPathValue: string,
+    readonly length: number,
+  ) {}
+
+  tmpPath(): string { return this.tmpPathValue; }
+
+  private async handle(): Promise<fssync.promises.FileHandle> {
+    if (!this.fh) this.fh = await fssync.promises.open(this.tmpPathValue, 'r');
+    return this.fh;
+  }
+
+  async crc32(): Promise<number> {
+    const fh = await this.handle();
+    const hasher = new Crc32Hasher();
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK);
+    let position = 0;
+    while (position < this.length) {
+      const { bytesRead } = await fh.read(buf, 0, Math.min(STREAM_CHUNK, this.length - position), position);
+      if (bytesRead <= 0) break;
+      hasher.update(buf.subarray(0, bytesRead));
+      position += bytesRead;
     }
-    const parts: Buffer[] = [];
-    let got = 0;
-    let settled = false;
+    return hasher.digest() >>> 0;
+  }
 
-    const cleanup = (): void => {
-      stream.off('readable', onReadable);
-      stream.off('end', onEnd);
-      stream.off('error', onError);
-      stream.off('close', onClose);
-    };
-    const finish = (eof: boolean): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({ buf: Buffer.concat(parts, got), eof });
-    };
-    const onError = (err: unknown): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-    const onClose = (): void => {
-      // Some streams close without a final 'end' after an abort; resolve with
-      // whatever was accumulated so the caller can classify a partial frame.
-      if (!settled && got < n) finish(true);
-    };
-    const drain = (): void => {
-      while (got < n) {
-        let chunk: Buffer | null;
-        try {
-          chunk = stream.read(n - got) as Buffer | null;
-        } catch (err) {
-          onError(err);
-          return;
-        }
-        if (chunk === null) break;
-        parts.push(chunk);
-        got += chunk.length;
-        if (got >= n) {
-          finish(false);
-          return;
-        }
-      }
-    };
-    const onReadable = (): void => drain();
-    const onEnd = (): void => {
-      drain();
-      if (!settled) finish(got < n);
-    };
+  async read(position: number, length: number): Promise<Buffer> {
+    const fh = await this.handle();
+    const out = Buffer.allocUnsafe(length);
+    let total = 0;
+    while (total < length) {
+      const { bytesRead } = await fh.read(out, total, length - total, position + total);
+      if (bytesRead <= 0) throw new Error(`unexpected EOF in spooled payload at ${position + total}`);
+      total += bytesRead;
+    }
+    return out;
+  }
 
-    stream.on('readable', onReadable);
-    stream.on('end', onEnd);
-    stream.on('error', onError);
-    stream.on('close', onClose);
-    drain();
-  });
-}
+  async all(): Promise<Buffer> {
+    return this.read(0, this.length);
+  }
 
-function peekVersionId(body: Buffer): number | undefined {
-  if (body.length < RECORD_HEADER_SIZE) return undefined;
-  try {
-    const id = Number(body.readBigUInt64LE(8));
-    return Number.isSafeInteger(id) && id > 0 ? id : undefined;
-  } catch {
-    return undefined;
+  async close(): Promise<void> {
+    if (this.fh) {
+      await this.fh.close();
+      this.fh = null;
+    }
+  }
+
+  async discard(): Promise<void> {
+    await this.close();
+    await fs.rm(this.tmpPathValue, { force: true });
   }
 }
 
-interface ProcessContext {
-  archiveId: string;
-  store: Store;
-  committed: Map<number, VersionMeta>;
-}
+/**
+ * Streaming frame sink for HTTP ingestion. Complete bodies are spooled to tmp
+ * files; a body cut by EOF returns a `short` result carrying every arrived
+ * byte (header plus partial payload, capped to a bounded prefix). A short frame
+ * is, by definition, the last thing in the stream, so no resync is needed.
+ */
+class IngestFrameSink implements FrameSink {
+  constructor(
+    private readonly store: Store,
+    private readonly archiveId: string,
+    private readonly src: ByteSource,
+  ) {}
 
-async function publishMeta(meta: VersionMeta, store: Store): Promise<VersionMeta> {
-  meta.createdAt = meta.createdAt ?? Date.now();
-  await store.putVersionMeta(meta);
-  return meta;
-}
+  private short(parts: Buffer[]): FrameSinkResult {
+    // Cap retained partial bytes: only the fixed header is needed to classify.
+    const joined = Buffer.concat(parts);
+    return { short: true, partial: joined.length > RECORD_HEADER_SIZE + 4096
+      ? joined.subarray(0, RECORD_HEADER_SIZE + 4096)
+      : joined };
+  }
 
-async function markCorrupt(
-  ctx: ProcessContext,
-  h: RecordHeaderFields | null,
-  reason: string,
-  message: string,
-  extra?: Partial<VersionMeta>,
-): Promise<VersionMeta> {
-  const now = Date.now();
-  const meta: VersionMeta = {
-    archiveId: ctx.archiveId,
-    versionId: h?.versionId ?? extra?.versionId ?? 0,
-    recordType: h?.recordType ?? extra?.recordType ?? 0,
-    parentId: h?.parentId ?? extra?.parentId ?? 0,
-    restoredSize: h?.restoredSize ?? extra?.restoredSize ?? 0,
-    codec: h?.codec ?? extra?.codec ?? 0,
-    payloadLength: h?.payloadLength ?? extra?.payloadLength ?? 0,
-    payloadCrc32: h?.payloadCrc32 ?? extra?.payloadCrc32 ?? 0,
-    contentCrc32: h?.contentCrc32 ?? extra?.contentCrc32 ?? 0,
-    status: 'corrupt',
-    reason,
-    message,
-    createdAt: now,
-    ...extra,
-  };
-  const saved = await publishMeta(meta, ctx.store);
-  if (saved.versionId > 0) ctx.committed.set(saved.versionId, saved);
-  return saved;
-}
+  async complete(frameLength: number): Promise<FrameSinkResult> {
+    const headerRead = await this.src.read(RECORD_HEADER_SIZE);
+    const headerBuf = headerRead.buf;
+    if (headerRead.eof) return this.short([headerBuf]);
 
-async function processRecord(
-  ctx: ProcessContext,
-  body: Buffer,
-  frameLength: number,
-): Promise<{ meta: VersionMeta } | { malformed: MalformedRecord }> {
-  const started = Date.now();
-  let header: RecordHeaderFields & { headerCrcValid: boolean };
-  try {
-    header = parseRecordHeader(body.subarray(0, RECORD_HEADER_SIZE));
-  } catch (err) {
-    const fe = err as FormatError;
-    const versionId = peekVersionId(body);
-    if (versionId !== undefined) {
-      const meta = await markCorrupt(ctx, null, fe.code || REASON.BAD_RECORD_HEADER, fe.message, {
-        versionId,
-        recordType: body.length > 4 ? body.readUInt32LE(4) : 0,
-        parentId: body.length >= 24 ? Number(body.readBigUInt64LE(16)) : 0,
-        restoredSize: body.length >= 32 ? Number(body.readBigUInt64LE(24)) : 0,
-        verifyMs: Date.now() - started,
+    let parsed: RecordHeaderFields & { headerCrcValid: boolean };
+    try {
+      parsed = parseRecordHeader(headerBuf);
+    } catch (err) {
+      const fe = err as { code?: string; message: string };
+      // Header unusable: consume the rest of the declared frame so framing
+      // stays aligned with subsequent records, then report via headerError.
+      const skipped = await this.skip(frameLength - RECORD_HEADER_SIZE);
+      if (skipped) return this.short([headerBuf, skipped]);
+      return {
+        short: false,
+        header: null,
+        headerError: { code: fe.code ?? REASON.BAD_RECORD_HEADER, message: fe.message },
+        rawHeader: headerBuf,
+        frameCrcOk: false,
+        payloadCrc: 0,
+        payload: new BufferPayloadSource(Buffer.alloc(0)),
+      };
+    }
+    const payloadLength = parsed.payloadLength;
+
+    const tmpPath = this.store.tmpPayloadPath(this.archiveId, parsed.versionId);
+    const ws = await this.store.openPayloadWriter(tmpPath);
+    const frameHasher = new Crc32Hasher();
+    const payloadHasher = new Crc32Hasher();
+    frameHasher.update(headerBuf);
+
+    const write = (chunk: Buffer): Promise<void> =>
+      new Promise((resolve, reject) => {
+        const onError = (err: Error): void => {
+          ws.off('drain', onDrain);
+          reject(err);
+        };
+        const onDrain = (): void => {
+          ws.off('error', onError);
+          resolve();
+        };
+        if (ws.write(chunk)) {
+          resolve();
+          return;
+        }
+        ws.once('drain', onDrain);
+        ws.once('error', onError);
       });
-      return { meta };
-    }
-    return {
-      malformed: {
-        sequence: 0,
-        code: fe.code || REASON.BAD_RECORD_HEADER,
-        message: fe.message,
-        bytes: body.length,
-      },
+    const closeQuiet = async (): Promise<void> => {
+      await new Promise((resolve) => ws.close(() => resolve(null))).catch(() => {});
     };
-  }
 
-  const expectedLength = RECORD_HEADER_SIZE + header.payloadLength + TRAILER_SIZE;
-  if (frameLength !== expectedLength || body.length !== frameLength) {
-    const missingTrailer = body.length >= RECORD_HEADER_SIZE + header.payloadLength &&
-      body.length < expectedLength;
-    const reason = missingTrailer ? REASON.MISSING_TRAILER_CHECKSUM : REASON.FRAME_LENGTH_MISMATCH;
-    const meta = await markCorrupt(ctx, header, reason,
-      `frame length ${frameLength} / body ${body.length} does not match header expectation ${expectedLength}`,
-      { verifyMs: Date.now() - started });
-    return { meta };
-  }
-
-  const payload = body.subarray(RECORD_HEADER_SIZE, RECORD_HEADER_SIZE + header.payloadLength);
-  const trailer = body.subarray(RECORD_HEADER_SIZE + header.payloadLength, expectedLength);
-
-  if (!header.headerCrcValid) {
-    const meta = await markCorrupt(ctx, header, REASON.BAD_RECORD_HEADER, 'record header CRC mismatch', {
-      verifyMs: Date.now() - started,
-    });
-    return { meta };
-  }
-
-  // Trailing frame checksum covers header + payload.
-  const storedFrameCrc = trailer.readUInt32LE(0);
-  const actualFrameCrc = crc32(body.subarray(0, body.length - TRAILER_SIZE)) >>> 0;
-  if (storedFrameCrc !== actualFrameCrc) {
-    const meta = await markCorrupt(ctx, header, REASON.TRAILER_CRC_MISMATCH,
-      `trailing checksum 0x${storedFrameCrc.toString(16)} != computed 0x${(actualFrameCrc >>> 0).toString(16)}`,
-      { verifyMs: Date.now() - started });
-    return { meta };
-  }
-
-  // Payload checksum.
-  const payloadCrc = crc32(payload) >>> 0;
-  if (payloadCrc !== (header.payloadCrc32 >>> 0)) {
-    const meta = await markCorrupt(ctx, header, REASON.PAYLOAD_CRC_MISMATCH,
-      `payload CRC 0x${header.payloadCrc32.toString(16)} != computed 0x${payloadCrc.toString(16)}`,
-      { verifyMs: Date.now() - started });
-    return { meta };
-  }
-
-  // Decompress (catches truncated compressed streams).
-  let decoded: Buffer;
-  try {
-    decoded = decompressPayload(payload, header.codec);
-  } catch (err) {
-    const fe = err as FormatError;
-    const meta = await markCorrupt(ctx, header, fe.code || REASON.COMPRESSION_FAILED, fe.message, {
-      verifyMs: Date.now() - started,
-    });
-    return { meta };
-  }
-
-  if (header.recordType === 1) {
-    // FULL snapshot.
-    if (decoded.length !== header.restoredSize) {
-      const meta = await markCorrupt(ctx, header, REASON.RESTORED_SIZE_MISMATCH,
-        `declared restoredSize ${header.restoredSize} but decompressed ${decoded.length}`,
-        { verifyMs: Date.now() - started });
-      return { meta };
+    // frameLength is authoritative: a MISSING_TRAILER frame declares a body
+    // without the 4-byte checksum, so never read past the declared body.
+    const bodyRemaining = frameLength - RECORD_HEADER_SIZE;
+    const payloadToRead = Math.min(payloadLength, bodyRemaining);
+    let payloadBytes = 0;
+    let need = payloadToRead;
+    const partialTail: Buffer[] = [];
+    while (need > 0) {
+      const { buf, eof } = await this.src.read(Math.min(STREAM_CHUNK, need));
+      if (eof) {
+        partialTail.push(buf);
+        await closeQuiet();
+        await fs.rm(tmpPath, { force: true });
+        return this.short([headerBuf, ...partialTail]);
+      }
+      frameHasher.update(buf);
+      payloadHasher.update(buf);
+      await write(buf);
+      payloadBytes += buf.length;
+      need -= buf.length;
     }
-    const contentCrc = crc32(decoded) >>> 0;
-    if (contentCrc !== (header.contentCrc32 >>> 0)) {
-      const meta = await markCorrupt(ctx, header, REASON.CONTENT_CRC_MISMATCH,
-        `content CRC 0x${header.contentCrc32.toString(16)} != computed 0x${contentCrc.toString(16)}`,
-        { verifyMs: Date.now() - started });
-      return { meta };
-    }
-    const blob = await ctx.store.writeBlob(ctx.archiveId, header.versionId, payload);
-    const meta: VersionMeta = {
-      archiveId: ctx.archiveId,
-      versionId: header.versionId,
-      recordType: header.recordType,
-      parentId: 0,
-      restoredSize: header.restoredSize,
-      codec: header.codec,
-      payloadLength: header.payloadLength,
-      payloadCrc32: header.payloadCrc32,
-      contentCrc32: header.contentCrc32,
-      status: 'readable',
-      blob,
-      createdAt: Date.now(),
-      verifyMs: Date.now() - started,
-    };
-    await publishMeta(meta, ctx.store);
-    ctx.committed.set(meta.versionId, meta);
-    return { meta };
-  }
 
-  // DELTA record: decode ops first (own structural validity).
-  let ops;
-  try {
-    ops = decodeOps(decoded);
-  } catch (err) {
-    const fe = err as FormatError;
-    const meta = await markCorrupt(ctx, header, fe.code || REASON.DELTA_OPS_MALFORMED, fe.message, {
-      verifyMs: Date.now() - started,
+    let frameCrcOk = false;
+    let leftover = bodyRemaining - payloadToRead;
+    if (leftover >= TRAILER_SIZE) {
+      const trailerRead = await this.src.read(TRAILER_SIZE);
+      if (trailerRead.eof) {
+        await closeQuiet();
+        await fs.rm(tmpPath, { force: true });
+        return this.short([headerBuf]);
+      }
+      frameCrcOk = (frameHasher.digest() >>> 0) === (trailerRead.buf.readUInt32LE(0) >>> 0);
+      leftover -= TRAILER_SIZE;
+    }
+    // Any extra declared bytes (length mismatch frames): consume to stay aligned.
+    if (leftover > 0) {
+      const extra = await this.skip(leftover);
+      if (extra) {
+        await closeQuiet();
+        await fs.rm(tmpPath, { force: true });
+        return this.short([headerBuf, extra]);
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      ws.end((err?: Error | null) => (err ? reject(err) : resolve()));
     });
-    return { meta };
+    const payloadCrc = payloadHasher.digest() >>> 0;
+
+    // Always keep the payload in the spooled tmp file: it becomes the blob on
+    // success and is deleted on failure, so no payload is ever fully resident.
+    const payload: PayloadSource = new TmpFilePayloadSource(tmpPath, payloadBytes);
+    return { short: false, header: parsed, rawHeader: headerBuf, frameCrcOk, payloadCrc, payload };
   }
 
-  const parent = ctx.committed.get(header.parentId) ?? (await ctx.store.getVersionMeta(ctx.archiveId, header.parentId));
-  if (!parent) {
-    const meta = await markCorrupt(ctx, header, REASON.PARENT_NOT_FOUND,
-      `delta references parent version ${header.parentId} which is absent from the archive`,
-      { verifyMs: Date.now() - started });
-    return { meta };
-  }
-
-  if (parent.status !== 'readable') {
-    const meta: VersionMeta = {
-      archiveId: ctx.archiveId,
-      versionId: header.versionId,
-      recordType: header.recordType,
-      parentId: header.parentId,
-      restoredSize: header.restoredSize,
-      codec: header.codec,
-      payloadLength: header.payloadLength,
-      payloadCrc32: header.payloadCrc32,
-      contentCrc32: header.contentCrc32,
-      status: 'blocked',
-      reason: REASON.PARENT_UNREADABLE,
-      message: `cannot restore delta because parent version ${parent.versionId} is ${parent.status}${parent.reason ? ` (${parent.reason})` : ''}`,
-      blockedBy: { versionId: parent.versionId, reason: parent.reason ?? parent.status },
-      opsCount: ops.length,
-      createdAt: Date.now(),
-      verifyMs: Date.now() - started,
-    };
-    await publishMeta(meta, ctx.store);
-    ctx.committed.set(meta.versionId, meta);
-    return { meta };
-  }
-
-  // Validate the delta by applying it to the parent's restored segmented
-  // content. The returned SegmentedContent is local to this verification and
-  // its segment splices never mutate the shared backing buffers.
-  try {
-    const candidate = await restoreChain(ctx.store, ctx.archiveId, parent);
-    candidate.applyOps(ops);
-    if (candidate.size !== header.restoredSize) {
-      const meta = await markCorrupt(ctx, header, REASON.RESTORED_SIZE_MISMATCH,
-        `delta restores to ${candidate.size} bytes but header declares ${header.restoredSize}`,
-        { opsCount: ops.length, verifyMs: Date.now() - started });
-      return { meta };
+  /**
+   * Consume and discard n bytes. Returns a non-empty Buffer if the source ended
+   * early (the leftover arrived bytes), otherwise null.
+   */
+  private async skip(n: number): Promise<Buffer | null> {
+    let need = n;
+    while (need > 0) {
+      const { buf, eof } = await this.src.read(Math.min(STREAM_CHUNK, need));
+      need -= buf.length;
+      if (eof) return buf;
     }
-    const contentCrc = candidate.crc32() >>> 0;
-    if (contentCrc !== (header.contentCrc32 >>> 0)) {
-      const meta = await markCorrupt(ctx, header, REASON.CONTENT_CRC_MISMATCH,
-        `restored content CRC 0x${contentCrc.toString(16)} != declared 0x${header.contentCrc32.toString(16)}`,
-        { opsCount: ops.length, verifyMs: Date.now() - started });
-      return { meta };
-    }
-  } catch (err) {
-    const fe = err as FormatError;
-    const code = fe.code === REASON.DELTA_APPLY_FAILED ? REASON.DELTA_APPLY_FAILED : REASON.DELTA_APPLY_FAILED;
-    const meta = await markCorrupt(ctx, header, code, `delta application failed: ${(err as Error).message}`, {
-      opsCount: ops.length,
-      verifyMs: Date.now() - started,
-    });
-    return { meta };
+    return null;
   }
-
-  const blob = await ctx.store.writeBlob(ctx.archiveId, header.versionId, payload);
-  const meta: VersionMeta = {
-    archiveId: ctx.archiveId,
-    versionId: header.versionId,
-    recordType: header.recordType,
-    parentId: header.parentId,
-    restoredSize: header.restoredSize,
-    codec: header.codec,
-    payloadLength: header.payloadLength,
-    payloadCrc32: header.payloadCrc32,
-    contentCrc32: header.contentCrc32,
-    status: 'readable',
-    blob,
-    opsCount: ops.length,
-    createdAt: Date.now(),
-    verifyMs: Date.now() - started,
-  };
-  await publishMeta(meta, ctx.store);
-  ctx.committed.set(meta.versionId, meta);
-  return { meta };
 }
 
 export async function ingestArchive(input: {
@@ -412,22 +290,19 @@ export async function ingestArchive(input: {
     summary: { receivedBytes: 0, recordCount: 0, readable: 0, corrupt: 0, blocked: 0, malformed: 0, finishedAt: 0 },
   };
 
-  const commitCounts = (): IngestSummary => {
-    const summaries = report.records;
-    return {
-      receivedBytes: report.receivedBytes,
-      recordCount: summaries.length,
-      readable: summaries.filter((r) => r.status === 'readable').length,
-      corrupt: summaries.filter((r) => r.status === 'corrupt').length,
-      blocked: summaries.filter((r) => r.status === 'blocked').length,
-      malformed: report.malformed.length,
-      finishedAt: Date.now(),
-    };
-  };
+  const commitCounts = (): IngestSummary => ({
+    receivedBytes: report.receivedBytes,
+    recordCount: report.records.length,
+    readable: report.records.filter((r) => r.status === 'readable').length,
+    corrupt: report.records.filter((r) => r.status === 'corrupt').length,
+    blocked: report.records.filter((r) => r.status === 'blocked').length,
+    malformed: report.malformed.length,
+    finishedAt: Date.now(),
+  });
 
   // ---- Archive header ----
-  const fixed = await readExact(stream, ARCHIVE_HEADER_FIXED_SIZE);
-  report.receivedBytes += fixed.buf.length;
+  const source = new StreamByteSource(stream);
+  const fixed = await source.read(ARCHIVE_HEADER_FIXED_SIZE);
   if (fixed.eof || fixed.buf.length < ARCHIVE_HEADER_FIXED_SIZE) {
     report.fatal = { code: REASON.BAD_ARCHIVE_HEADER, message: 'archive stream ended before fixed header' };
     report.summary = commitCounts();
@@ -443,8 +318,7 @@ export async function ingestArchive(input: {
     await store.upsertArchiveMeta(archiveId, { lastReport: report.summary });
     return report;
   }
-  const labelResult = await readExact(stream, parsedHeader.labelLength);
-  report.receivedBytes += labelResult.buf.length;
+  const labelResult = await source.read(parsedHeader.labelLength);
   if (labelResult.eof || labelResult.buf.length < parsedHeader.labelLength) {
     report.fatal = { code: REASON.BAD_ARCHIVE_HEADER, message: 'archive label truncated' };
     report.summary = commitCounts();
@@ -457,69 +331,130 @@ export async function ingestArchive(input: {
   // Seed the session view with versions already on disk (e.g. re-upload).
   const committed = new Map<number, VersionMeta>();
   for (const m of await store.listVersionMetas(archiveId)) committed.set(m.versionId, m);
-  const ctx: ProcessContext = { archiveId, store, committed };
 
-  // ---- Records ----
-  let sequence = 0;
-  for (;;) {
-    const prefix = await readExact(stream, FRAME_PREFIX_SIZE);
-    report.receivedBytes += prefix.buf.length;
-    if (prefix.eof && prefix.buf.length === 0) break; // clean end of archive
-    if (prefix.eof || prefix.buf.length < FRAME_PREFIX_SIZE) {
+  const backend = new StoreRestoreBackend(store, archiveId);
+  const services: VerifyServices = { archiveId, backend };
+  const sink = new IngestFrameSink(store, archiveId, source);
+
+  const publish = async (meta: VersionMeta): Promise<void> => {
+    meta.createdAt = meta.createdAt ?? Date.now();
+    await store.putVersionMeta(meta);
+    if (meta.versionId > 0) committed.set(meta.versionId, meta);
+  };
+
+  const onEvent = async (ev: WalkEvent): Promise<void> => {
+    if (ev.kind === 'malformed') {
       report.malformed.push({
-        sequence,
-        code: REASON.FRAME_PREFIX_TRUNCATED,
-        message: 'frame length prefix truncated by end of stream',
-        bytes: prefix.buf.length,
+        sequence: ev.sequence, code: ev.code, message: ev.message, bytes: ev.bytes, versionId: ev.versionId,
       });
-      break;
-    }
-    const frameLength = prefix.buf.readUInt32LE(0);
-    if (frameLength < RECORD_HEADER_SIZE + TRAILER_SIZE || frameLength > MAX_FRAME_LENGTH) {
-      report.malformed.push({
-        sequence,
-        code: REASON.FRAME_LENGTH_MISMATCH,
-        message: `implausible frameLength ${frameLength}`,
-      });
-      break; // cannot resynchronize a length-framed stream
+      return;
     }
 
-    const bodyResult = await readExact(stream, frameLength);
-    report.receivedBytes += bodyResult.buf.length;
-    sequence += 1;
-
-    if (bodyResult.eof || bodyResult.buf.length < frameLength) {
-      // Outer frame never completed: if its header is present we can still
-      // record the version as corrupt (upload interrupted mid-record).
-      const partial = bodyResult.buf;
-      const vid = peekVersionId(partial);
-      if (vid !== undefined && !committed.has(vid)) {
-        const h = partial.length >= RECORD_HEADER_SIZE ? safeHeader(partial) : null;
-        const meta = await markCorrupt(ctx, h, REASON.RECORD_TRUNCATED,
-          `record frame ended mid-stream (${partial.length}/${frameLength} body bytes received)`,
-          { verifyMs: 0 });
-        report.records.push(toSummary(meta));
-      } else {
+    if (ev.kind === 'truncated') {
+      const vid = ev.versionId;
+      const h = ev.header;
+      if (vid === undefined || committed.has(vid)) {
         report.malformed.push({
-          sequence,
+          sequence: ev.sequence,
           code: REASON.RECORD_TRUNCATED,
           message: 'record frame truncated by end of stream',
-          bytes: partial.length,
+          bytes: ev.partial.length,
           versionId: vid,
         });
+        return;
       }
-      break;
+      const partial = ev.partial;
+      const meta: VersionMeta = h
+        ? {
+            archiveId,
+            versionId: vid,
+            recordType: h.recordType,
+            parentId: h.parentId,
+            restoredSize: h.restoredSize,
+            codec: h.codec,
+            payloadLength: h.payloadLength,
+            payloadCrc32: h.payloadCrc32,
+            contentCrc32: h.contentCrc32,
+            status: 'corrupt',
+            reason: REASON.RECORD_TRUNCATED,
+            message: `record frame ended mid-stream (${partial.length}/${ev.frameLength} body bytes received)`,
+            createdAt: Date.now(),
+          }
+        : {
+            archiveId,
+            versionId: vid,
+            recordType: partial.length > 4 ? partial.readUInt32LE(4) : 0,
+            parentId: partial.length >= 24 ? Number(partial.readBigUInt64LE(16)) : 0,
+            restoredSize: partial.length >= 32 ? Number(partial.readBigUInt64LE(24)) : 0,
+            codec: 0, payloadLength: 0, payloadCrc32: 0, contentCrc32: 0,
+            status: 'corrupt',
+            reason: REASON.RECORD_TRUNCATED,
+            message: `record frame ended mid-stream (${partial.length}/${ev.frameLength} body bytes received)`,
+            createdAt: Date.now(),
+          };
+      await publish(meta);
+      report.records.push(toSummary(meta));
+      return;
     }
 
-    const outcome = await processRecord(ctx, bodyResult.buf, frameLength);
-    if ('malformed' in outcome) {
-      report.malformed.push({ ...outcome.malformed, sequence });
-    } else {
-      report.records.push(toSummary(outcome.meta));
+    // Complete frame: classify through the shared verification core.
+    if (!ev.header) {
+      const result = classifyBadHeader(
+        services,
+        ev.rawHeader,
+        ev.headerError ?? { code: REASON.BAD_RECORD_HEADER, message: 'unparsable record header' },
+      );
+      if (result.kind === 'malformed') {
+        report.malformed.push({ sequence: ev.sequence, code: result.code, message: result.message, bytes: result.bytes, versionId: result.versionId });
+      } else {
+        await publish(result.meta);
+        report.records.push(toSummary(result.meta));
+      }
+      return;
     }
+
+    const result = await verifyRecord({
+      services,
+      header: ev.header,
+      frameLength: ev.frameLength,
+      bodyLength: ev.frameLength,
+      frameCrcOk: ev.frameCrcOk,
+      payloadCrc: ev.payloadCrc,
+      payload: ev.payload,
+    });
+
+    if (result.kind === 'malformed') {
+      report.malformed.push({ sequence: ev.sequence, code: result.code, message: result.message, bytes: result.bytes, versionId: result.versionId });
+      await cleanupPayload(ev.payload);
+      return;
+    }
+
+    const meta = result.meta;
+    if (meta.status === 'readable') {
+      const spool = ev.payload as TmpFilePayloadSource;
+      await spool.close();
+      meta.blob = await store.commitPayload(archiveId, meta.versionId, spool.tmpPath());
+    } else {
+      await cleanupPayload(ev.payload);
+    }
+    await publish(meta);
+    report.records.push(toSummary(meta));
+  };
+
+  try {
+    await walkFrames(source, sink, onEvent);
+  } catch (err) {
+    // Stream errors (e.g. socket reset): committed versions are already on disk.
+    if (process.env.LAB_INGEST_DEBUG) console.error('ingest walk error:', (err as Error).stack ?? err);
+    report.malformed.push({
+      sequence: report.records.length,
+      code: 'UPLOAD_INTERRUPTED',
+      message: (err as Error).message,
+    });
   }
 
   report.ok = !report.fatal;
+  report.receivedBytes = source.bytesRead;
   report.summary = commitCounts();
   const archiveMeta = await store.readArchiveMeta(archiveId);
   await store.upsertArchiveMeta(archiveId, {
@@ -528,14 +463,13 @@ export async function ingestArchive(input: {
     lastUploadAt: Date.now(),
     lastReport: report.summary,
   });
+  await store.cleanTmp(archiveId);
   return report;
 }
 
-function safeHeader(body: Buffer): RecordHeaderFields | null {
-  try {
-    return parseRecordHeader(body.subarray(0, RECORD_HEADER_SIZE));
-  } catch {
-    return null;
+async function cleanupPayload(payload: PayloadSource): Promise<void> {
+  if (payload instanceof TmpFilePayloadSource) {
+    await (payload as TmpFilePayloadSource).discard();
   }
 }
 
