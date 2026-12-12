@@ -82,15 +82,62 @@ export interface StorageStats {
 
 const JSON_SUFFIX = '.json';
 
+/** Positioned, reference-counted reader over one retained blob file. */
+export class BlobFile {
+  refs = 1;
+  private closed = false;
+
+  constructor(
+    private readonly fh: import('node:fs/promises').FileHandle,
+    readonly size: number,
+    private readonly onRelease: () => void,
+  ) {}
+
+  /** Read exactly `length` bytes at `filePosition` into a fresh/supplied buffer. */
+  async read(filePosition: number, length: number): Promise<Buffer> {
+    if (this.closed) throw new Error('blob file handle is closed');
+    const out = Buffer.allocUnsafe(length);
+    const { bytesRead } = await this.fh.read(out, 0, length, filePosition);
+    if (bytesRead !== length) throw new Error(`blob short read: wanted ${length}, got ${bytesRead}`);
+    return out;
+  }
+
+  /** Read into an existing buffer (bounded-memory block reads). */
+  async readInto(out: Buffer, filePosition: number): Promise<number> {
+    if (this.closed) throw new Error('blob file handle is closed');
+    const { bytesRead } = await this.fh.read(out, 0, out.length, filePosition);
+    return bytesRead;
+  }
+
+  release(): void {
+    this.onRelease();
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.fh.close().catch(() => undefined);
+  }
+}
+
 export class Store {
   readonly rootDir: string;
   private readonly blobCache = new Map<string, { buf: Buffer; size: number }>();
   private cachedBytes = 0;
   private readonly maxCacheBytes: number;
+  private readonly blobFiles = new Map<string, BlobFile>();
+  private readonly maxOpenBlobFiles = 8;
+  /**
+   * Blobs at or above this size are persisted but never retained in the
+   * in-memory cache: a single 256 MiB FULL payload must not pin that much
+   * RSS. They are read back from disk (bounded by the cache budget) instead.
+   */
+  private readonly maxCachedBlobBytes: number;
 
-  constructor(rootDir: string, maxCacheBytes = 512 * 1024 * 1024) {
+  constructor(rootDir: string, maxCacheBytes = 64 * 1024 * 1024, maxCachedBlobBytes = 32 * 1024 * 1024) {
     this.rootDir = path.resolve(rootDir);
     this.maxCacheBytes = maxCacheBytes;
+    this.maxCachedBlobBytes = maxCachedBlobBytes;
   }
 
   archiveDir(archiveId: string): string {
@@ -109,6 +156,11 @@ export class Store {
     return path.join(this.archiveDir(archiveId), 'tmp');
   }
 
+  /** Public accessor used by streaming delta verification spills. */
+  tmpPath(archiveId: string): string {
+    return this.tmpDir(archiveId);
+  }
+
   archiveMetaPath(archiveId: string): string {
     return path.join(this.archiveDir(archiveId), 'archive.json');
   }
@@ -119,6 +171,53 @@ export class Store {
 
   blobPath(archiveId: string, versionId: number): string {
     return path.join(this.blobsDir(archiveId), `${versionId}.bin`);
+  }
+
+  /**
+   * A persistent, positioned reader for one retained blob. File handles are
+   * pooled so concurrent range reads share one descriptor; callers must
+   * release() when their restoration ends.
+   */
+  async openBlobFile(archiveId: string, versionId: number): Promise<BlobFile> {
+    const key = this.blobFileKey(archiveId, versionId);
+    const existing = this.blobFiles.get(key);
+    if (existing) {
+      existing.refs += 1;
+      return existing;
+    }
+    const fh = await fs.open(this.blobPath(archiveId, versionId), 'r');
+    const st = await fh.stat();
+    const blob = new BlobFile(fh, st.size, () => this.releaseBlobFile(key));
+    this.blobFiles.set(key, blob);
+    this.trimBlobFiles();
+    return blob;
+  }
+
+  private blobFileKey(archiveId: string, versionId: number): string {
+    return `${archiveId}\u0000${versionId}`;
+  }
+
+  private trimBlobFiles(): void {
+    while (this.blobFiles.size > this.maxOpenBlobFiles) {
+      const oldestKey = this.blobFiles.keys().next().value;
+      if (oldestKey === undefined) break;
+      const blob = this.blobFiles.get(oldestKey);
+      if (!blob) {
+        this.blobFiles.delete(oldestKey);
+        continue;
+      }
+      if (blob.refs > 0) break; // in use; keep the rest rather than closing it
+      this.blobFiles.delete(oldestKey);
+      void blob.close();
+    }
+  }
+
+  private releaseBlobFile(key: string): void {
+    // Map deletion happens when refs drop to zero and the handle can be pooled.
+    const blob = this.blobFiles.get(key);
+    if (!blob) return;
+    blob.refs -= 1;
+    if (blob.refs <= 0) this.trimBlobFiles();
   }
 
   async ensureLayout(archiveId: string): Promise<void> {
@@ -206,6 +305,29 @@ export class Store {
     await this.atomicWriteJson(this.versionMetaPath(meta.archiveId, meta.versionId), meta);
   }
 
+  /**
+   * Move an already-verified FrameSpool region onto the retained blob path
+   * without copying the whole frame through one Buffer. Large FULL payloads
+   * are published this way; only the payload region (excluding record header
+   * and trailer) is retained. The spool file is consumed on success.
+   */
+  async publishSpooledBlob(
+    archiveId: string,
+    versionId: number,
+    spool: {
+      publishRegionAs(finalPath: string, regionStart: number, regionLength: number): Promise<void>;
+      dispose(): Promise<void>;
+    },
+    regionStart: number,
+    regionLength: number,
+  ): Promise<string> {
+    await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
+    const finalPath = this.blobPath(archiveId, versionId);
+    await spool.publishRegionAs(finalPath, regionStart, regionLength);
+    await spool.dispose();
+    return path.relative(this.archiveDir(archiveId), finalPath);
+  }
+
   /** Persist a verified payload blob atomically. */
   async writeBlob(archiveId: string, versionId: number, payload: Buffer): Promise<string> {
     await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
@@ -213,9 +335,7 @@ export class Store {
     const tmpPath = path.join(this.tmpDir(archiveId), `v${versionId}.${process.pid}.${Date.now()}.tmp`);
     await fs.writeFile(tmpPath, payload);
     await fs.rename(tmpPath, finalPath);
-    this.blobCache.set(this.cacheKey(archiveId, versionId), { buf: payload, size: payload.length });
-    this.cachedBytes += payload.length;
-    this.evictCache();
+    this.cacheBlob(archiveId, versionId, payload);
     return path.relative(this.archiveDir(archiveId), finalPath);
   }
 
@@ -224,10 +344,28 @@ export class Store {
     const cached = this.blobCache.get(key);
     if (cached) return cached.buf;
     const buf = await fs.readFile(this.blobPath(archiveId, versionId));
+    this.cacheBlob(archiveId, versionId, buf);
+    return buf;
+  }
+
+  /** Retain a blob only when it fits both the total budget and per-blob ceiling. */
+  private cacheBlob(archiveId: string, versionId: number, buf: Buffer): void {
+    if (buf.length >= this.maxCachedBlobBytes) {
+      // Too large to pin: ensure no stale entry lingers, rely on disk reads.
+      const key = this.cacheKey(archiveId, versionId);
+      const old = this.blobCache.get(key);
+      if (old) {
+        this.blobCache.delete(key);
+        this.cachedBytes -= old.size;
+      }
+      return;
+    }
+    const key = this.cacheKey(archiveId, versionId);
+    const existing = this.blobCache.get(key);
+    if (existing) this.cachedBytes -= existing.size;
     this.blobCache.set(key, { buf, size: buf.length });
     this.cachedBytes += buf.length;
     this.evictCache();
-    return buf;
   }
 
   private cacheKey(archiveId: string, versionId: number): string {
@@ -264,7 +402,7 @@ export class Store {
     await fs.rm(this.archiveDir(archiveId), { recursive: true, force: true });
   }
 
-  /** Remove leftover temp files from interrupted uploads. */
+  /** Remove leftover temp files (including spill dirs) from interrupted uploads. */
   async cleanTmp(archiveId: string): Promise<void> {
     const dir = this.tmpDir(archiveId);
     let names: string[];
@@ -273,7 +411,7 @@ export class Store {
     } catch {
       return;
     }
-    await Promise.all(names.map((n) => fs.rm(path.join(dir, n), { force: true })));
+    await Promise.all(names.map((n) => fs.rm(path.join(dir, n), { recursive: true, force: true })));
   }
 
   async storageStats(archiveId: string): Promise<StorageStats> {

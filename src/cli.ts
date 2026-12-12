@@ -21,7 +21,13 @@ import {
   parseArchiveHeaderFixed,
   parseRecordHeader,
 } from './format';
-import { buildCorruptArchive, buildGoodArchive, buildTruncatedTailArchive } from './builder';
+import {
+  buildCalibrationArchive,
+  buildCorruptArchive,
+  buildGoodArchive,
+  buildTrailingByteArchive,
+  buildTruncatedTailArchive,
+} from './builder';
 
 function usage(): void {
   console.log(`labarc — LABARC/1 archive tool
@@ -34,6 +40,8 @@ Profiles:
   good     256 MiB near-incompressible FULL + 24 derived versions (<=64 KiB new each)
   corrupt  corruption isolation matrix (truncated deflate / bad checksums / size mismatch)
   trunc    one good version plus a record cut mid-frame
+  calib    8 KiB root + one 192 MiB scan-insert delta (compressed payload < 2 MiB) + two branches
+  trail    valid delta plus one extra byte past its deflate stream, a blocked child and a good branch
 `);
 }
 
@@ -65,9 +73,13 @@ async function cmdCreate(args: string[]): Promise<number> {
       ? buildCorruptArchive()
       : profile === 'trunc'
         ? buildTruncatedTailArchive()
-        : null;
+        : profile === 'calib'
+          ? await buildCalibrationArchive()
+          : profile === 'trail'
+            ? await buildTrailingByteArchive()
+            : null;
   if (!built) {
-    console.error(`error: unknown profile '${profile}' (want good|corrupt|trunc)`);
+    console.error(`error: unknown profile '${profile}' (want good|corrupt|trunc|calib|trail)`);
     return 2;
   }
   const total = built.chunks.reduce((a, c) => a + c.length, 0);

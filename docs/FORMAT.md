@@ -97,6 +97,23 @@ u32 opCount
 
 服务内部用**分段内容模型**表示还原结果：256 MiB 不变主体作为一个共享 Buffer 段，小编辑只新增/切分少量段。范围读只拷贝请求区间，全量 CRC 按段增量计算，因此 24 个小增量不会导致 24 份 256 MiB 物化副本。
 
+### 4.1 压缩流的严格结束边界（DELTA）
+
+DELTA 的 DEFLATE_RAW payload 必须被裸 deflate 流**恰好消费完**：
+
+- 服务以流式 inflate 逐块解压，并在流结束后比对引擎实际消费的输入字节数与 `payloadLength`。
+- 压缩流提前结束（缺少结束块）→ `COMPRESSED_DATA_TRUNCATED`。
+- 压缩流正常结束后，payload 里**还残留一个或多个完整字节**（哪怕帧 CRC、payload CRC、content CRC 全部正确）→ `COMPRESSED_TRAILING_BYTES`，该版本判 `corrupt`，其子版本 `blocked`；同批从完好祖先派生的旁支不受影响。
+- 一次性 `inflateRawSync` 会忽略结束块之后的字节，因此严格边界只能用记录“已消费字节数”的流式引擎实现。
+
+### 4.2 大负载的流式处理与内存边界
+
+校准场景里一条 DELTA 可在 8 KiB 根版上插入 192 MiB 扫描数据，而整条压缩负载不足 2 MiB。为把服务进程峰值 RSS 压在 160 MiB 内：
+
+- 摄取大帧时把帧体**分块落盘到临时 spool 文件**（不做整帧 `Buffer.concat`），帧/payload CRC 增量计算；验证通过后只把 payload 区间块拷贝为保留 blob。
+- DELTA 校验时 inflate 输出按操作流**边解析边应用**，不物化整个解压结果；超过阈值（256 KiB）的 INSERT/REPLACE 数据直接写入 spool，分段内容以“文件 + 偏移 + 长度”段引用。
+- 读取时沿父链还原：大的 RAW 根版与落盘插入段都走**带显式位置的分块文件读**，范围请求只读取涉及区间；HTTP 响应结束即释放本次还原持有的 spool 与文件句柄。
+
 ## 5. 损坏分类与版本状态
 
 服务把每个版本持久化为三种状态之一，并给出机器可读原因码：
@@ -104,7 +121,7 @@ u32 opCount
 | 状态 | 含义 | 典型 reason |
 |---|---|---|
 | `readable` | 帧完整且全部校验/还原通过 | — |
-| `corrupt` | **版本自身损坏**（记录本身可定位但验证失败，或帧在流中截断且能识别 versionId） | `BAD_RECORD_HEADER`、`FRAME_LENGTH_MISMATCH`、`MISSING_TRAILER_CHECKSUM`、`TRAILER_CRC_MISMATCH`、`PAYLOAD_CRC_MISMATCH`、`CODEC_UNSUPPORTED`、`COMPRESSED_DATA_TRUNCATED`（压缩数据截断，如裸 deflate 流缺少结束块，解压抛 `Z_BUF_ERROR/unexpected end of file`）、`COMPRESSION_FAILED`、`RESTORED_SIZE_MISMATCH`（还原长度与声明不符）、`CONTENT_CRC_MISMATCH`、`DELTA_OPS_MALFORMED`、`DELTA_APPLY_FAILED`、`PARENT_NOT_FOUND`、`RECORD_TRUNCATED`、`BAD_ARCHIVE_HEADER`（归档级致命） |
+| `corrupt` | **版本自身损坏**（记录本身可定位但验证失败，或帧在流中截断且能识别 versionId） | `BAD_RECORD_HEADER`、`FRAME_LENGTH_MISMATCH`、`MISSING_TRAILER_CHECKSUM`、`TRAILER_CRC_MISMATCH`、`PAYLOAD_CRC_MISMATCH`、`CODEC_UNSUPPORTED`、`COMPRESSED_DATA_TRUNCATED`（压缩数据截断，如裸 deflate 流缺少结束块，解压抛 `Z_BUF_ERROR/unexpected end of file`）、`COMPRESSED_TRAILING_BYTES`（压缩流在 payload 结束前就正常终止，其后还残留一个或多个完整字节；此时各项 CRC 仍可能全部正确）、`COMPRESSION_FAILED`、`RESTORED_SIZE_MISMATCH`（还原长度与声明不符）、`CONTENT_CRC_MISMATCH`、`DELTA_OPS_MALFORMED`、`DELTA_APPLY_FAILED`、`PARENT_NOT_FOUND`、`RECORD_TRUNCATED`、`BAD_ARCHIVE_HEADER`（归档级致命） |
 | `blocked` | 该 DELTA 自身记录有效，但父版本（或父链上某祖先）不可读，导致无法还原 | `PARENT_UNREADABLE`，并带 `blockedBy={versionId,reason}`；详情接口还会沿链解析出 `rootCause`（最初的损坏祖先） |
 
 关键隔离保证：
@@ -132,6 +149,8 @@ u32 opCount
   生成 256 MiB 近不可压缩 FULL（确定性伪随机字节，RAW）+ 24 个跨祖先拓扑的 DELTA（每个新增明文 ≤ 64 KiB，循环使用 INSERT/DELETE/REPLACE）。
 - `--profile corrupt`：11 个版本的损坏对照矩阵（含第 5 节全部关键类别与隔离分支）。
 - `--profile trunc`：完整 v1 + 中途截断的 v2 帧。
+- `--profile calib`：8 KiB RAW 根版 + 一条插入 192 MiB 扫描数据的 DELTA（压缩后的整条负载 < 2 MiB）+ 两个从根版派生的小分支；扫描明文按块流式生成、流式压缩，不在内存中物化。
+- `--profile trail`：一条 DELTA 的裸 deflate 流合法但 payload 末尾多出恰好一个完整字节（重算全部 CRC 使其仍自洽），外加一个被阻断的子版本和一条从同一完好根版派生、仍可读的旁支。
 - `node dist/cli.js inspect <file.labarc>`：逐帧打印头部与各项 CRC/长度校验。
 
 生成器与服务共用 `src/format.ts`、`src/delta.ts`，保证规范、写入、读取三者一致。

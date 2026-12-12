@@ -14,7 +14,7 @@
  * chunk, never copied into one archive buffer) plus in-process expectations
  * used by the replay assertions.
  */
-import { crc32 } from './crc';
+import { crc32, Crc32Hasher } from './crc';
 import {
   CODEC_DEFLATE_RAW,
   CODEC_RAW,
@@ -34,11 +34,47 @@ import {
   replaceOp,
   type Op,
 } from './delta';
+import { PassThrough } from 'node:stream';
+import zlib from 'node:zlib';
 
 export const GOOD_FULL_BYTES = 256 * 1024 * 1024;
 export const GOOD_DERIVED_COUNT = 24;
 export const MAX_DELTA_NEW_BYTES = 64 * 1024;
 export const STORAGE_LIMIT_BYTES = 384 * 1024 * 1024;
+
+// ---- Calibration profile constants ---------------------------------------
+export const CALIB_ROOT_BYTES = 8 * 1024;
+export const CALIB_SCAN_BYTES = 192 * 1024 * 1024;
+export const CALIB_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
+export const CALIB_REVIEW_WINDOW = 8 * 1024;
+export const CALIB_SCAN_LINE = 1024;
+export const CALIB_SCAN_INSERT_OFFSET = 4096;
+
+/** Deterministic scan-line pattern backing the 192 MiB calibration insert. */
+export interface ScanPattern {
+  /** Repeating line length. */
+  lineLength: number;
+  /** Byte at logical scan offset `i`. */
+  byteAt(i: number): number;
+}
+
+export function makeScanPattern(lineLength = CALIB_SCAN_LINE, tag = 'LABARC-SCAN'): ScanPattern {
+  const tagBytes = Buffer.from(tag, 'ascii');
+  return {
+    lineLength,
+    byteAt(i: number): number {
+      const line = Math.floor(i / lineLength);
+      const col = i % lineLength;
+      if (col < tagBytes.length) return tagBytes[col];
+      // Deterministic, low-entropy line content: highly compressible.
+      return (line * 31 + col * 7) & 0xff;
+    },
+  };
+}
+
+function fillScan(buf: Buffer, pattern: ScanPattern, scanOffset = 0): void {
+  for (let i = 0; i < buf.length; i += 1) buf[i] = pattern.byteAt(scanOffset + i);
+}
 
 export type ExpectedStatus = 'readable' | 'corrupt' | 'blocked';
 
@@ -61,6 +97,21 @@ export interface BuiltArchive {
   expectations: VersionExpectation[];
   /** Expected restored segments for readable versions (replay-side oracle). */
   contentByVersion: Map<number, SegmentedContent>;
+  /** Byte oracle for versions too large to materialize (calibration scan). */
+  oracle?: ArchiveOracle;
+}
+
+/** Per-version byte oracle used when the restored content is intentionally not materialized. */
+export interface VersionOracle {
+  versionId: number;
+  restoredSize: number;
+  contentCrc: number;
+  byteAt(i: number): number;
+  slice(start: number, endExclusive: number): Buffer;
+}
+
+export interface ArchiveOracle {
+  versions: Map<number, VersionOracle>;
 }
 
 /** Deterministic xorshift32 PRNG. */
@@ -442,4 +493,247 @@ export function buildTruncatedTailArchive(archiveId = 'replay-trunc'): Truncated
   expectations.push({ versionId: 2, parentId: 1, recordType: 2, status: 'corrupt', reason: 'RECORD_TRUNCATED', restoredSize: h2.restoredSize });
 
   return { archiveId, label, chunks, expectations, contentByVersion, goodVersionId: 1, partialVersionId: 2 };
+}
+
+// ---------------------------------------------------------------------------
+// Calibration profile: 8 KiB root + one delta inserting 192 MiB of scan data
+// whose whole compressed payload stays under 2 MiB, plus two small branches.
+// Everything is built with streaming compression; the 192 MiB plaintext is
+// never held in memory (the replay process must also honor the RSS cap).
+// ---------------------------------------------------------------------------
+
+/** Assemble the delta op-stream bytes for the calibration scan insert. */
+function calibrationOpsBytes(insertOffset: number, scanLength: number): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32LE(1, 0); // opsVersion
+  head.writeUInt32LE(1, 4); // opCount
+  const opHead = Buffer.alloc(21);
+  opHead.writeUInt8(1, 0); // INSERT
+  opHead.writeBigUInt64LE(BigInt(insertOffset), 1);
+  opHead.writeUInt32LE(scanLength, 9);
+  opHead.writeBigUInt64LE(0n, 13);
+  return Buffer.concat([head, opHead]);
+}
+
+export interface CalibrationArchive extends BuiltArchive {
+  scan: ScanPattern;
+  insertOffset: number;
+  scanLength: number;
+  deltaPayloadLength: number;
+}
+
+export async function buildCalibrationArchive(archiveId = 'replay-calib'): Promise<CalibrationArchive> {
+  const label = 'labarc replay: 8KiB root + 192MiB scan calibration delta + two branches';
+  const chunks: Buffer[] = [writeArchiveHeader(label, 1700000004000)];
+  const expectations: VersionExpectation[] = [];
+  const contentByVersion = new Map<number, SegmentedContent>();
+  const oracleVersions = new Map<number, VersionOracle>();
+  const pattern = makeScanPattern();
+  const insertOffset = CALIB_SCAN_INSERT_OFFSET;
+  const scanLength = CALIB_SCAN_BYTES;
+
+  // ---- v1: 8 KiB deterministic RAW root --------------------------------
+  const root = randomBuffer(CALIB_ROOT_BYTES, 0xcafe);
+  const rootCrc = crc32(root) >>> 0;
+  const h1: RecordHeaderFields = {
+    recordType: 1, versionId: 1, parentId: 0, restoredSize: root.length,
+    codec: CODEC_RAW, payloadLength: root.length, payloadCrc32: rootCrc, contentCrc32: rootCrc,
+  };
+  chunks.push(...standardRecordChunks({ header: h1, payload: root }));
+  contentByVersion.set(1, SegmentedContent.fromBuffer(root));
+  expectations.push({ versionId: 1, parentId: 0, recordType: 1, status: 'readable', restoredSize: root.length, contentCrc: rootCrc });
+
+  // ---- v2: one INSERT of 192 MiB scan data; compressed payload < 2 MiB --
+  const v2Size = root.length + scanLength;
+  const opsBytes = calibrationOpsBytes(insertOffset, scanLength);
+  // The service streams deflate; the builder stream-compresses the same op
+  // stream plus the synthetic scan body without materializing the 192 MiB
+  // plaintext.
+  const calibPayload = await compressCalibrationOpsStream(opsBytes, scanLength, pattern);
+  if (calibPayload.length >= CALIB_MAX_PAYLOAD_BYTES) {
+    throw new Error(`calibration payload ${calibPayload.length} exceeds ${CALIB_MAX_PAYLOAD_BYTES} byte budget`);
+  }
+  const deltaCrc = crc32(calibPayload) >>> 0;
+
+  // Content CRC of root with the scan inserted at insertOffset.
+  const contentCrcV2 = await calibrationContentCrc(root, insertOffset, pattern, scanLength);
+  const h2: RecordHeaderFields = {
+    recordType: 2, versionId: 2, parentId: 1, restoredSize: v2Size,
+    codec: CODEC_DEFLATE_RAW, payloadLength: calibPayload.length,
+    payloadCrc32: deltaCrc, contentCrc32: contentCrcV2,
+  };
+  chunks.push(...standardRecordChunks({ header: h2, payload: calibPayload }));
+  expectations.push({ versionId: 2, parentId: 1, recordType: 2, status: 'readable', restoredSize: v2Size, contentCrc: contentCrcV2 });
+
+  const v2ByteAt = (i: number): number => {
+    if (i < insertOffset) return root[i];
+    if (i < insertOffset + scanLength) return pattern.byteAt(i - insertOffset);
+    return root[i - scanLength];
+  };
+  const v2Slice = (start: number, endExclusive: number): Buffer => {
+    const out = Buffer.allocUnsafe(endExclusive - start);
+    for (let i = start; i < endExclusive; i += 1) out[i - start] = v2ByteAt(i);
+    return out;
+  };
+  oracleVersions.set(2, {
+    versionId: 2, restoredSize: v2Size, contentCrc: contentCrcV2, byteAt: v2ByteAt, slice: v2Slice,
+  });
+
+  // ---- v3: small branch directly off the 8 KiB root ---------------------
+  const branch3Data = Buffer.from('CALIB-BRANCH-A head marker 0123456789', 'ascii');
+  const ops3 = [insertOp(0, branch3Data)];
+  const dp3 = deltaPayload(ops3);
+  const seg3 = SegmentedContent.fromBuffer(root).applyOps(ops3);
+  contentByVersion.set(3, seg3);
+  const h3: RecordHeaderFields = {
+    recordType: 2, versionId: 3, parentId: 1, restoredSize: seg3.size,
+    codec: CODEC_DEFLATE_RAW, payloadLength: dp3.payload.length, payloadCrc32: crc32(dp3.payload) >>> 0,
+    contentCrc32: seg3.crc32() >>> 0,
+  };
+  chunks.push(...standardRecordChunks({ header: h3, payload: dp3.payload }));
+  expectations.push({ versionId: 3, parentId: 1, recordType: 2, status: 'readable', restoredSize: seg3.size, contentCrc: h3.contentCrc32 });
+
+  // ---- v4: second small branch, a replace on the root -------------------
+  const branch4Data = Buffer.from('CALIB-BRANCH-B replaced region!!', 'ascii');
+  const ops4 = [replaceOp(2048, 32, branch4Data)];
+  const dp4 = deltaPayload(ops4);
+  const seg4 = SegmentedContent.fromBuffer(root).applyOps(ops4);
+  contentByVersion.set(4, seg4);
+  const h4: RecordHeaderFields = {
+    recordType: 2, versionId: 4, parentId: 1, restoredSize: seg4.size,
+    codec: CODEC_DEFLATE_RAW, payloadLength: dp4.payload.length, payloadCrc32: crc32(dp4.payload) >>> 0,
+    contentCrc32: seg4.crc32() >>> 0,
+  };
+  chunks.push(...standardRecordChunks({ header: h4, payload: dp4.payload }));
+  expectations.push({ versionId: 4, parentId: 1, recordType: 2, status: 'readable', restoredSize: seg4.size, contentCrc: h4.contentCrc32 });
+
+  return {
+    archiveId, label, chunks, expectations, contentByVersion,
+    oracle: { versions: oracleVersions },
+    scan: pattern, insertOffset, scanLength, deltaPayloadLength: calibPayload.length,
+  };
+}
+
+/**
+ * Deflate the calibration op stream: the fixed 29-byte op header prefix
+ * followed by the 192 MiB synthetic scan body, produced block by block so the
+ * plaintext never exists as one heap allocation.
+ */
+async function compressCalibrationOpsStream(prefix: Buffer, scanLength: number, pattern: ScanPattern): Promise<Buffer> {
+  const deflater = zlib.createDeflateRaw({ level: 6 });
+  const sink = new PassThrough();
+  deflater.pipe(sink);
+  const compressed: Buffer[] = [];
+  const done = new Promise<void>((resolve, reject) => {
+    sink.on('data', (c: Buffer) => compressed.push(c));
+    sink.on('error', reject);
+    sink.on('end', resolve);
+  });
+  if (!deflater.write(prefix)) {
+    await new Promise<void>((resolve) => deflater.once('drain', resolve));
+  }
+  const blockSize = 512 * 1024;
+  let produced = 0;
+  while (produced < scanLength) {
+    const take = Math.min(blockSize, scanLength - produced);
+    const block = Buffer.allocUnsafe(take);
+    fillScan(block, pattern, produced);
+    if (!deflater.write(block)) {
+      await new Promise<void>((resolve) => deflater.once('drain', resolve));
+    }
+    produced += take;
+  }
+  await new Promise<void>((resolve) => deflater.end(resolve));
+  await done;
+  return Buffer.concat(compressed);
+}
+
+/** Streaming CRC-32 of [root prefix][scan][root suffix]. */
+async function calibrationContentCrc(
+  root: Buffer,
+  insertOffset: number,
+  pattern: ScanPattern,
+  scanLength: number,
+): Promise<number> {
+  const hasher = new Crc32Hasher();
+  hasher.update(root.subarray(0, insertOffset));
+  const blockSize = 512 * 1024;
+  let produced = 0;
+  while (produced < scanLength) {
+    const take = Math.min(blockSize, scanLength - produced);
+    const block = Buffer.allocUnsafe(take);
+    fillScan(block, pattern, produced);
+    hasher.update(block);
+    produced += take;
+  }
+  hasher.update(root.subarray(insertOffset));
+  return hasher.digest() >>> 0;
+}
+
+/**
+ * Trailing-byte corruption profile: one good 8 KiB root, one calibration-style
+ * delta whose deflate stream is valid but is followed by exactly one extra
+ * complete byte (all frame/payload checksums are recomputed and valid), plus a
+ * blocked child and a good side branch from the same root.
+ */
+export async function buildTrailingByteArchive(archiveId = 'replay-trail'): Promise<BuiltArchive> {
+  const label = 'labarc replay: one extra byte after the compressed stream';
+  const chunks: Buffer[] = [writeArchiveHeader(label, 1700000005000)];
+  const expectations: VersionExpectation[] = [];
+  const contentByVersion = new Map<number, SegmentedContent>();
+
+  // v1: 8 KiB RAW root.
+  const root = randomBuffer(CALIB_ROOT_BYTES, 0xb0b0);
+  const rootCrc = crc32(root) >>> 0;
+  const h1: RecordHeaderFields = {
+    recordType: 1, versionId: 1, parentId: 0, restoredSize: root.length,
+    codec: CODEC_RAW, payloadLength: root.length, payloadCrc32: rootCrc, contentCrc32: rootCrc,
+  };
+  chunks.push(...standardRecordChunks({ header: h1, payload: root }));
+  contentByVersion.set(1, SegmentedContent.fromBuffer(root));
+  expectations.push({ versionId: 1, parentId: 0, recordType: 1, status: 'readable', restoredSize: root.length, contentCrc: rootCrc });
+
+  // v2: a small valid deflate delta, then one extra complete byte appended to
+  // the payload. Header/payload/frame CRCs are all recomputed over the actual
+  // (trailing-byte-bearing) bytes, so only strict stream-end detection fails.
+  const ops2 = [insertOp(128, Buffer.from('TRAILING-BYTE-CORRUPTION-MARKER', 'ascii'))];
+  const goodCompressed = compressPayload(encodeOps(ops2), CODEC_DEFLATE_RAW, 6);
+  const poisoned = Buffer.concat([goodCompressed, Buffer.from([0x5a])]);
+  const h2: RecordHeaderFields = {
+    recordType: 2, versionId: 2, parentId: 1, restoredSize: root.length + 33,
+    codec: CODEC_DEFLATE_RAW, payloadLength: poisoned.length,
+    payloadCrc32: crc32(poisoned) >>> 0, contentCrc32: 0,
+  };
+  chunks.push(...standardRecordChunks({ header: h2, payload: poisoned }));
+  expectations.push({ versionId: 2, parentId: 1, recordType: 2, status: 'corrupt', reason: 'COMPRESSED_TRAILING_BYTES', restoredSize: h2.restoredSize });
+
+  // v3: valid delta whose parent is the corrupt v2 -> blocked.
+  const ops3 = [insertOp(0, Buffer.from('child of a trailing-byte corrupt v2', 'ascii'))];
+  const dp3 = deltaPayload(ops3);
+  const h3: RecordHeaderFields = {
+    recordType: 2, versionId: 3, parentId: 2, restoredSize: h2.restoredSize + 36,
+    codec: CODEC_DEFLATE_RAW, payloadLength: dp3.payload.length, payloadCrc32: crc32(dp3.payload) >>> 0,
+    contentCrc32: 0,
+  };
+  chunks.push(...standardRecordChunks({ header: h3, payload: dp3.payload }));
+  expectations.push({
+    versionId: 3, parentId: 2, recordType: 2, status: 'blocked',
+    reason: 'PARENT_UNREADABLE', blockedByVersion: 2, blockedByReason: 'COMPRESSED_TRAILING_BYTES',
+    restoredSize: h3.restoredSize,
+  });
+
+  // v4: good side branch straight from the intact root — must stay readable.
+  const ops4 = [replaceOp(1024, 16, Buffer.from('SIDE-BRANCH-STILL-READABLE', 'ascii'))];
+  const dp4 = deltaPayload(ops4);
+  const seg4 = SegmentedContent.fromBuffer(root).applyOps(ops4);
+  contentByVersion.set(4, seg4);
+  const h4: RecordHeaderFields = {
+    recordType: 2, versionId: 4, parentId: 1, restoredSize: seg4.size,
+    codec: CODEC_DEFLATE_RAW, payloadLength: dp4.payload.length, payloadCrc32: crc32(dp4.payload) >>> 0,
+    contentCrc32: seg4.crc32() >>> 0,
+  };
+  chunks.push(...standardRecordChunks({ header: h4, payload: dp4.payload }));
+  expectations.push({ versionId: 4, parentId: 1, recordType: 2, status: 'readable', restoredSize: seg4.size, contentCrc: h4.contentCrc32 });
+
+  return { archiveId, label, chunks, expectations, contentByVersion };
 }

@@ -27,12 +27,18 @@ import { Crc32Hasher, crc32 } from './crc';
 import {
   GOOD_FULL_BYTES,
   STORAGE_LIMIT_BYTES,
+  CALIB_MAX_PAYLOAD_BYTES,
+  CALIB_REVIEW_WINDOW,
+  CALIB_SCAN_INSERT_OFFSET,
+  buildCalibrationArchive,
+  buildTrailingByteArchive,
   buildCorruptArchive,
   buildGoodArchive,
   buildPauseArchive,
   buildTruncatedTailArchive,
   randomBuffer,
   type BuiltArchive,
+  type CalibrationArchive,
 } from './builder';
 import { writeArchiveHeader, recordFrameChunks, encodeRecordHeader, type RecordHeaderFields } from './format';
 
@@ -42,6 +48,8 @@ const DATA_DIR = process.env.LAB_REPLAY_DATA_DIR
   : path.join(REPO_ROOT, '.replay-data');
 const DEADLINE_MS = 80_000;
 const BUDGET_WARN_MS = 72_000;
+/** Every service process participating in ingest/readback must stay under this. */
+const RSS_BUDGET_MIB = 160;
 
 const tStart = Date.now();
 const failures: string[] = [];
@@ -173,6 +181,51 @@ async function rangeGet(port: number, urlPath: string, start: number, end: numbe
     contentRange: r.headers['content-range'],
     contentLength: r.headers['content-length'],
   };
+}
+
+/**
+ * Peak RSS of a service process. Prefers /proc/<pid>/status VmHWM, the
+ * authoritative kernel high-water mark: on this Node/Linux combination
+ * getrusage().ru_maxrss is inflated by file-backed IO and over-reports (e.g.
+ * 320 MiB while the real VmHWM is ~100 MiB). Falls back to ru_maxrss where
+ * /proc is unavailable.
+ */
+async function processMaxRssMiB(port: number): Promise<number> {
+  const mem = await getJson(port, '/debug/memory');
+  if (mem.vmHwmMiB && mem.vmHwmMiB > 0) return Number(mem.vmHwmMiB);
+  return Number(mem.maxRssMiB);
+}
+
+/** Assert every observed service process stays under the 160 MiB RSS budget. */
+async function assertRssBudget(ports: Array<{ name: string; port: number }>): Promise<number> {
+  let worst = 0;
+  for (const { name, port } of ports) {
+    const mib = await processMaxRssMiB(port);
+    worst = Math.max(worst, mib);
+    check(mib <= RSS_BUDGET_MIB, `RSS budget: ${name} peak ${mib} MiB <= ${RSS_BUDGET_MIB} MiB`, mib);
+  }
+  return worst;
+}
+
+/**
+ * Download a range and compare it byte-for-byte against a VersionOracle slice.
+ * Kept allocation-bounded: only the requested window is materialized.
+ */
+async function checkOracleRange(
+  port: number,
+  urlPath: string,
+  oracle: { slice(s: number, e: number): Buffer },
+  start: number,
+  endInclusive: number,
+  name: string,
+): Promise<void> {
+  const rr = await rangeGet(port, urlPath, start, endInclusive);
+  const expected = oracle.slice(start, endInclusive + 1);
+  check(
+    rr.status === 206 && rr.body.equals(expected),
+    name,
+    { status: rr.status, range: [start, endInclusive] },
+  );
 }
 
 async function waitForVersion(port: number, archiveId: string, versionId: number, timeoutMs = 8000): Promise<any> {
@@ -375,7 +428,11 @@ async function main(): Promise<number> {
   const corrupt: BuiltArchive = buildCorruptArchive();
   const trunc: BuiltArchive = buildTruncatedTailArchive();
   const pause: BuiltArchive = buildPauseArchive();
-  log(`archives built: good chunks=${good.chunks.length}, corrupt chunks=${corrupt.chunks.length}, trunc chunks=${trunc.chunks.length}`);
+  const calib: CalibrationArchive = await buildCalibrationArchive();
+  const trailing: BuiltArchive = await buildTrailingByteArchive();
+  log(`archives built: good chunks=${good.chunks.length}, corrupt chunks=${corrupt.chunks.length}, ` +
+    `calib payload=${calib.deltaPayloadLength} B (limit ${CALIB_MAX_PAYLOAD_BYTES})`);
+  log(`calibration: 8 KiB root + 192 MiB scan insert, compressed delta ${(calib.deltaPayloadLength / 1024).toFixed(1)} KiB`);
 
   try {
     server = await startServer(DATA_DIR);
@@ -435,7 +492,88 @@ async function main(): Promise<number> {
         'out-of-range returns 416 with Content-Range: bytes */size', { status: bad.status, contentRange: bad.contentRange });
     });
 
-    // ---- Phase 3: storage cap ---------------------------------------------
+    // ---- Phase 3: calibration profile (8 KiB root, 192 MiB scan delta) ----
+    await phase('calibration: 8KiB root + 192MiB scan delta + two branches', async () => {
+      check(calib.deltaPayloadLength < CALIB_MAX_PAYLOAD_BYTES,
+        `calibration compressed payload ${calib.deltaPayloadLength} B stays under 2 MiB`, calib.deltaPayloadLength);
+
+      const up = await uploadChunks(port, calib.archiveId, calib.chunks);
+      check(up.status === 200, 'calibration upload returns 200', up.status);
+      const s = up.report?.summary;
+      check(!!s && s.recordCount === 4 && s.readable === 4 && s.corrupt === 0 && s.blocked === 0,
+        'all four calibration versions verified readable', s);
+
+      const detail = await getJson(port, `/api/v1/archives/${calib.archiveId}`);
+      check(detail.versions.length === 4, 'calibration archive lists 4 versions', detail.versions.length);
+
+      const oracleV2 = calib.oracle!.versions.get(2)!;
+      const v2Path = `/api/v1/archives/${calib.archiveId}/versions/2/content`;
+
+      // The <= 8 KiB review window cut around the scan insert boundary.
+      const windowStart = CALIB_SCAN_INSERT_OFFSET - 1024;
+      await checkOracleRange(port, v2Path, oracleV2, windowStart, windowStart + CALIB_REVIEW_WINDOW - 1,
+        'calibration: review window (<= 8 KiB) across the insert boundary exact');
+
+      // Range reads inside the 192 MiB scan region, at its start and deep in.
+      await checkOracleRange(port, v2Path, oracleV2, CALIB_SCAN_INSERT_OFFSET, CALIB_SCAN_INSERT_OFFSET + 4095,
+        'calibration: first 4 KiB of inserted scan exact');
+      const deepStart = CALIB_SCAN_INSERT_OFFSET + 100 * 1024 * 1024;
+      await checkOracleRange(port, v2Path, oracleV2, deepStart, deepStart + 8191,
+        'calibration: 8 KiB range 100 MiB into the scan exact');
+      // A range spanning the scan -> root tail boundary.
+      const spanStart = calib.expectations[1].restoredSize - 6000;
+      await checkOracleRange(port, v2Path, oracleV2, spanStart, spanStart + 5999,
+        'calibration: range spanning scan/root-tail boundary exact');
+
+      // Restored-size header on a range response and a 416 beyond the end.
+      const head = await httpRequest(port, 'HEAD', `${v2Path}?start=0&length=1`);
+      check(head.headers['x-restored-size'] === String(oracleV2.restoredSize),
+        'calibration: X-Restored-Size reports the full restored size', head.headers['x-restored-size']);
+      const beyond = await rangeGet(port, v2Path, oracleV2.restoredSize, oracleV2.restoredSize + 10);
+      check(beyond.status === 416, 'calibration: range beyond restored size returns 416', beyond.status);
+
+      // The two small side branches read exactly (both descend from the root,
+      // independent of the huge scan delta).
+      for (const vid of [3, 4]) {
+        const seg = calib.contentByVersion.get(vid)!;
+        const rr = await rangeGet(port, `/api/v1/archives/${calib.archiveId}/versions/${vid}/content`, 0, seg.size - 1);
+        check(rr.status === 206 && rr.body.equals(seg.toBuffer()),
+          `calibration: side branch v${vid} reads exactly`, rr.status);
+      }
+
+      // RSS while the service has ingested and served the calibration data.
+      await assertRssBudget([{ name: 'service (post calibration)', port }]);
+    });
+
+    // ---- Phase 3b: one extra byte after the compressed stream -------------
+    await phase('trailing byte: extra byte past deflate stream corrupts the version', async () => {
+      const up = await uploadChunks(port, trailing.archiveId, trailing.chunks);
+      check(up.status === 200, 'trailing-byte upload completes', up.status);
+      const s = up.report?.summary;
+      check(s?.recordCount === 4 && s.readable === 2 && s.corrupt === 1 && s.blocked === 1,
+        `trailing-byte counts readable=2 corrupt=1 blocked=1 (got ${JSON.stringify(s)})`, s);
+
+      const v2 = await getJson(port, `/api/v1/archives/${trailing.archiveId}/versions/2`);
+      check(v2.version.status === 'corrupt' && v2.version.reason === 'COMPRESSED_TRAILING_BYTES',
+        'extra trailing byte => corrupt/COMPRESSED_TRAILING_BYTES despite valid checksums', v2.version);
+      const v3 = await getJson(port, `/api/v1/archives/${trailing.archiveId}/versions/3`);
+      check(v3.version.status === 'blocked' && v3.version.blockedBy?.versionId === 2,
+        'child of the trailing-byte version is blocked', v3.version);
+      check(v3.rootCause?.versionId === 2 && v3.rootCause?.reason === 'COMPRESSED_TRAILING_BYTES',
+        'blocked child rootCause points at the trailing-byte corrupt ancestor', v3.rootCause);
+
+      const refusal = await httpRequest(port, 'GET', `/api/v1/archives/${trailing.archiveId}/versions/2/content`);
+      check(refusal.status === 409 && JSON.parse(refusal.body.toString()).error?.reason === 'COMPRESSED_TRAILING_BYTES',
+        'corrupt version content refused with 409 and the reason code', refusal.status);
+
+      // The side branch derived from the same intact root stays fully readable.
+      const sideSeg = trailing.contentByVersion.get(4)!;
+      const side = await rangeGet(port, `/api/v1/archives/${trailing.archiveId}/versions/4/content`, 0, sideSeg.size - 1);
+      check(side.status === 206 && side.body.equals(sideSeg.toBuffer()),
+        'side branch from the intact root remains readable after sibling corruption');
+    });
+
+    // ---- Phase 4: storage cap ---------------------------------------------
     await phase('storage cap accounting', async () => {
       const st = await getJson(port, `/api/v1/archives/${good.archiveId}/storage`);
       check(!!st, 'storage endpoint responds');
@@ -447,6 +585,16 @@ async function main(): Promise<number> {
       check(!!baseBlob && baseBlob.size === 256 * 1024 * 1024, 'v1 blob is exactly the 256 MiB full snapshot (no full-copy-per-version)', baseBlob);
       const deltaBytes = st.files.filter((f: any) => f.path.startsWith('blobs/') && f.path !== 'blobs/1.bin').reduce((a: number, f: any) => a + f.size, 0);
       check(deltaBytes < 8 * 1024 * 1024, `24 delta blobs total ${(deltaBytes / 1024).toFixed(1)} KiB (small incremental storage)`, deltaBytes);
+
+      // Calibration archive: retained data is the 8 KiB root plus the
+      // sub-2 MiB compressed delta — the 192 MiB scan is never materialized.
+      const cst = await getJson(port, `/api/v1/archives/${calib.archiveId}/storage`);
+      log(`replay-calib retained logicalBytes=${cst.logicalBytes} (${cst.logicalMebibytes} MiB), files=${cst.fileCount}`);
+      check(cst.logicalBytes < 4 * 1024 * 1024,
+        `calibration retained size ${(cst.logicalBytes / 1024).toFixed(1)} KiB stays tiny vs the 192 MiB scan`, cst.logicalBytes);
+      const calibDeltaBlob = cst.files.find((f: any) => f.path === 'blobs/2.bin');
+      check(!!calibDeltaBlob && calibDeltaBlob.size === calib.deltaPayloadLength && calibDeltaBlob.size < CALIB_MAX_PAYLOAD_BYTES,
+        'calibration delta blob is the compressed (< 2 MiB) payload only', calibDeltaBlob);
     });
 
     // ---- Phase 4: corrupt archive matrix -----------------------------------
@@ -539,6 +687,8 @@ async function main(): Promise<number> {
     });
 
     // ---- Phase 6: restart persistence --------------------------------------
+    // Capture the first process's peak RSS while it is still alive.
+    const firstProcessPeakRss = await processMaxRssMiB(port);
     await phase('restart service process and re-verify persisted state', async () => {
       await stopServer(server);
       server = null;
@@ -551,7 +701,7 @@ async function main(): Promise<number> {
 
       const list = await getJson(p2, '/api/v1/archives');
       const ids = (list?.archives ?? []).map((a: any) => a.id);
-      for (const id of ['replay-good', 'replay-corrupt', 'replay-trunc', 'replay-abort', 'replay-pause']) {
+      for (const id of ['replay-good', 'replay-corrupt', 'replay-trunc', 'replay-abort', 'replay-pause', calib.archiveId, trailing.archiveId]) {
         check(ids.includes(id), `archive ${id} still listed after restart (original archive no longer present)`, ids);
       }
 
@@ -583,9 +733,52 @@ async function main(): Promise<number> {
       check(t2?.version?.status === 'corrupt' && t2.version.reason === 'RECORD_TRUNCATED',
         'trunc archive unreadable status survives restart');
 
+      // ---- Calibration after restart: first reads must work with no archive on hand ----
+      const calibList = await getJson(p2, `/api/v1/archives/${calib.archiveId}`);
+      check(calibList?.versions?.length === 4 && calibList.versions.every((v: any) => v.status === 'readable'),
+        'calibration: all four versions readable after restart (original archive absent)');
+      const oracleV2 = calib.oracle!.versions.get(2)!;
+      const v2Path = `/api/v1/archives/${calib.archiveId}/versions/2/content`;
+      // First read of the 192 MiB-scan version after a cold start.
+      const coldWindowStart = CALIB_SCAN_INSERT_OFFSET - 1024;
+      await checkOracleRange(p2, v2Path, oracleV2, coldWindowStart, coldWindowStart + CALIB_REVIEW_WINDOW - 1,
+        'calibration after restart: review window exact on first read');
+      const coldDeep = CALIB_SCAN_INSERT_OFFSET + 150 * 1024 * 1024;
+      await checkOracleRange(p2, v2Path, oracleV2, coldDeep, coldDeep + 4095,
+        'calibration after restart: deep scan range exact on first read');
+      const coldHead = await httpRequest(p2, 'HEAD', `${v2Path}?start=0&length=1`);
+      check(coldHead.headers['x-restored-size'] === String(oracleV2.restoredSize),
+        'calibration after restart: restored size header intact');
+      // Side branches after restart.
+      for (const vid of [3, 4]) {
+        const seg = calib.contentByVersion.get(vid)!;
+        const rr = await rangeGet(p2, `/api/v1/archives/${calib.archiveId}/versions/${vid}/content`, 0, seg.size - 1);
+        check(rr.status === 206 && rr.body.equals(seg.toBuffer()),
+          `calibration after restart: side branch v${vid} exact`);
+      }
+      // Trailing-byte classification survives restart; side branch still reads.
+      const tv2 = await getJson(p2, `/api/v1/archives/${trailing.archiveId}/versions/2`);
+      check(tv2?.version?.status === 'corrupt' && tv2.version.reason === 'COMPRESSED_TRAILING_BYTES',
+        'trailing-byte corruption status survives restart');
+      const tv3 = await getJson(p2, `/api/v1/archives/${trailing.archiveId}/versions/3`);
+      check(tv3?.version?.status === 'blocked' && tv3.rootCause?.reason === 'COMPRESSED_TRAILING_BYTES',
+        'blocked child and rootCause survive restart');
+      const tSide = trailing.contentByVersion.get(4)!;
+      const side = await rangeGet(p2, `/api/v1/archives/${trailing.archiveId}/versions/4/content`, 0, tSide.size - 1);
+      check(side.status === 206 && side.body.equals(tSide.toBuffer()),
+        'trailing-byte archive side branch reads exactly after restart');
+
       const st = await getJson(p2, '/api/v1/archives/replay-good/storage');
       check(st.logicalBytes <= STORAGE_LIMIT_BYTES,
         `storage cap still satisfied after restart: ${(st.logicalBytes / 1024 / 1024).toFixed(2)} MiB`);
+
+      // RSS budget across BOTH service processes (startup -> exit). The first
+      // process was measured before shutdown; measure the restarted one live.
+      const restartedPeakRss = await processMaxRssMiB(p2);
+      check(firstProcessPeakRss <= RSS_BUDGET_MIB,
+        `RSS budget: first service process peak ${firstProcessPeakRss} MiB <= ${RSS_BUDGET_MIB} MiB`, firstProcessPeakRss);
+      check(restartedPeakRss <= RSS_BUDGET_MIB,
+        `RSS budget: restarted service process peak ${restartedPeakRss} MiB <= ${RSS_BUDGET_MIB} MiB`, restartedPeakRss);
 
       // The data directory contains only service-retained state (no uploaded
       // original archive file is needed or kept).
@@ -612,7 +805,8 @@ async function main(): Promise<number> {
     for (const f of failures) console.log(`  - ${f}`);
     return 1;
   }
-  console.log('REPLAY_OK — full readback, corruption isolation, restart persistence and 384 MiB cap all verified');
+  console.log('REPLAY_OK — full readback, calibration 192MiB streaming, trailing-byte isolation, ' +
+    'restart persistence, 384 MiB cap and 160 MiB RSS budget all verified');
   return 0;
 }
 

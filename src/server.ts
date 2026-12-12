@@ -245,6 +245,37 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     return;
   }
 
+  // Process-memory snapshot for the replay's RSS budget assertions. Values are
+  // in bytes; maxRssKiB comes from getrusage (kilobytes on Linux).
+  if (method === 'GET' && url.pathname === '/debug/memory') {
+    const mu = process.memoryUsage();
+    const ru = process.resourceUsage();
+    let vmHwmKiB = 0;
+    let vmRssKiB = 0;
+    try {
+      const status = require('node:fs').readFileSync(`/proc/${process.pid}/status`, 'utf8') as string;
+      const hwm = /VmHWM:\s+(\d+) kB/.exec(status);
+      const rss = /VmRSS:\s+(\d+) kB/.exec(status);
+      if (hwm) vmHwmKiB = Number(hwm[1]);
+      if (rss) vmRssKiB = Number(rss[1]);
+    } catch { /* non-Linux */ }
+    json(res, 200, {
+      pid: process.pid,
+      rssBytes: mu.rss,
+      rssMiB: Number((mu.rss / MIB).toFixed(3)),
+      heapUsedBytes: mu.heapUsed,
+      heapTotalBytes: mu.heapTotal,
+      externalBytes: mu.external,
+      arrayBuffersBytes: mu.arrayBuffers,
+      maxRssKiB: ru.maxRSS,
+      maxRssMiB: Number((ru.maxRSS / 1024).toFixed(3)),
+      vmHwmKiB,
+      vmHwmMiB: Number((vmHwmKiB / 1024).toFixed(3)),
+      vmRssMiB: Number((vmRssKiB / 1024).toFixed(3)),
+    });
+    return;
+  }
+
   if (pathParts[0] !== 'api' || pathParts[1] !== 'v1') {
     errorJson(res, 404, 'NOT_FOUND', `no route for ${method} ${url.pathname}`);
     return;
@@ -393,6 +424,8 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       }
 
       const { meta, content } = restored;
+      // Every exit path releases spill files backing this restoration.
+      try {
       const decision = resolveRange(req, url, meta.restoredSize);
       const baseHeaders: Record<string, string> = {
         'Content-Type': 'application/octet-stream',
@@ -441,6 +474,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
       await writeRangeToResponse(res, (s, e) => content.writeRange(res, s, e + 1), start, end);
       res.end();
       return;
+      } finally {
+        await content.dispose();
+      }
     }
   }
 

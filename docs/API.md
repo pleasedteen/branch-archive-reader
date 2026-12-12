@@ -120,6 +120,19 @@ curl -X PUT --data-binary @/tmp/good.labarc \
 
 服务与端点自描述 JSON。
 
+### `GET /debug/memory`
+
+进程内存快照，供内存预算自检（无需参数）。字段：
+
+| 字段 | 含义 |
+|---|---|
+| `rssBytes` / `rssMiB` | V8 视角当前常驻内存 |
+| `heapUsedBytes` / `heapTotalBytes` | V8 堆用量/总量 |
+| `externalBytes` / `arrayBuffersBytes` | 外部内存与 ArrayBuffer 占用 |
+| `maxRssKiB` / `maxRssMiB` | `getrusage()` 峰值（本环境会因文件 IO 高估，仅作交叉参考） |
+| `vmHwmKiB` / `vmHwmMiB` | `/proc/self/status` 的 **VmHWM**，内核口径真实峰值常驻内存（160 MiB 预算以此为准；非 Linux 为 0） |
+| `vmRssMiB` | `/proc/self/status` 的当前 VmRSS |
+
 ## 4. 按版本与字节范围读取内容
 
 ### `GET /api/v1/archives/:archiveId/versions/:versionId/content`
