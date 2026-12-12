@@ -30,11 +30,15 @@ import {
   buildCorruptArchive,
   buildGoodArchive,
   buildPauseArchive,
+  buildResyncArchive,
   buildTruncatedTailArchive,
   randomBuffer,
   type BuiltArchive,
 } from './builder';
 import { writeArchiveHeader, recordFrameChunks, encodeRecordHeader, type RecordHeaderFields } from './format';
+import { StreamByteSource } from './source';
+import { FrameReader } from './scanner';
+import { Readable } from 'node:stream';
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const DATA_DIR = process.env.LAB_REPLAY_DATA_DIR
@@ -342,7 +346,7 @@ async function pauseAndResume(port: number, plan: BuiltArchive): Promise<void> {
   const v2during = await httpRequest(port, 'GET', `/api/v1/archives/${plan.archiveId}/versions/2`);
   check(v2during.status === 404, 'pause test: unverified v2 is not readable while paused', v2during.status);
   const r1 = await rangeGet(port, `/api/v1/archives/${plan.archiveId}/versions/1/content`, 0, 4095);
-  check(r1.status === 206 && r1.body.equals(plan.contentByVersion.get(1)!.slice(0, 4096)),
+  check(r1.status === 206 && r1.body.equals(plan.contentByVersion.get(1)!.sliceSync(0, 4096)),
     'pause test: v1 byte range served during pause');
 
   // Resume the upload with the complete v2 frame and finish the request.
@@ -354,6 +358,50 @@ async function pauseAndResume(port: number, plan: BuiltArchive): Promise<void> {
   check(dl.status === 200 && dl.crc === (plan.expectations[1].contentCrc! >>> 0),
     'pause test: resumed v2 full restore CRC matches', { status: dl.status });
   socket.destroy();
+}
+
+// ---------------------------------------------------------------------------
+// Offline/online parity: shared scanner over a stream
+// ---------------------------------------------------------------------------
+
+interface ScannerRow {
+  versionId: number;
+  reason?: string;
+  resynchronized: boolean;
+}
+
+/**
+ * Drive the exact FrameReader used by `labarc inspect` over an in-memory
+ * stream of the archive's frame region, returning one row per frame. This is
+ * the offline engine; its classification must match the online service upload.
+ */
+async function scanOffline(plan: BuiltArchive): Promise<ScannerRow[]> {
+  const rows: ScannerRow[] = [];
+  // chunks[0] is the archive header; frames begin at chunks[1].
+  const source = new StreamByteSource(Readable.from(plan.chunks.slice(1)));
+  const reader = new FrameReader(source);
+  await reader.run({
+    async onFrameStart(_s, _fl, header) {
+      // One row per frame start; a later onShort annotates this same row.
+      rows.push({ versionId: header.versionId, resynchronized: false });
+    },
+    async onPayloadChunk() { /* checksum not needed for classification */ },
+    async onFrameEnd() { /* complete frame already recorded on start */ },
+    async onShort(event) {
+      const vid = event.header?.versionId ?? 0;
+      const existing = rows.find((r) => r.versionId === vid);
+      if (existing) {
+        existing.reason = event.reason;
+        existing.resynchronized = event.resynchronized;
+      } else {
+        rows.push({ versionId: vid, reason: event.reason, resynchronized: event.resynchronized });
+      }
+    },
+    async onPrefixTruncated() { /* not expected in these fixtures */ },
+    async onBadPrefix() { /* not expected in these fixtures */ },
+    async onEnd() { /* done */ },
+  });
+  return rows;
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +423,7 @@ async function main(): Promise<number> {
   const corrupt: BuiltArchive = buildCorruptArchive();
   const trunc: BuiltArchive = buildTruncatedTailArchive();
   const pause: BuiltArchive = buildPauseArchive();
+  const resync: BuiltArchive = buildResyncArchive();
   log(`archives built: good chunks=${good.chunks.length}, corrupt chunks=${corrupt.chunks.length}, trunc chunks=${trunc.chunks.length}`);
 
   try {
@@ -416,7 +465,7 @@ async function main(): Promise<number> {
         ];
         for (const [rs, re] of ranges) {
           const rr = await rangeGet(port, path0, rs, re);
-          const expected = oracle.slice(rs, re + 1);
+          const expected = oracle.sliceSync(rs, re + 1);
           const cr = `bytes ${rs}-${re}/${exp.restoredSize}`;
           check(
             rr.status === 206 && rr.body.equals(expected) && rr.contentRange === cr,
@@ -428,7 +477,7 @@ async function main(): Promise<number> {
 
       // Query-parameter range and 416 semantics.
       const q = await httpRequest(port, 'GET', `/api/v1/archives/${good.archiveId}/versions/3/content?start=100&length=100`);
-      check(q.status === 206 && q.body.equals(good.contentByVersion.get(3)!.slice(100, 200)),
+      check(q.status === 206 && q.body.equals(good.contentByVersion.get(3)!.sliceSync(100, 200)),
         'query range ?start=&length= works', q.status);
       const bad = await rangeGet(port, `/api/v1/archives/${good.archiveId}/versions/1/content`, 999_999_999_999, 1_000_000_000_000);
       check(bad.status === 416 && bad.contentRange === `bytes */${GOOD_FULL_BYTES}`,
@@ -508,14 +557,14 @@ async function main(): Promise<number> {
         ];
         for (const [rs, re] of probes) {
           const rr = await rangeGet(port, `/api/v1/archives/${corrupt.archiveId}/versions/${vid}/content`, rs, re);
-          check(rr.status === 206 && rr.body.equals(oracle.slice(rs, re + 1)),
+          check(rr.status === 206 && rr.body.equals(oracle.sliceSync(rs, re + 1)),
             `isolated good branch v${vid} range [${rs},${re}] exact despite corrupted neighbours`);
         }
       }
       // The headline isolation case: v5 descends directly from good v1 while
       // v3 (corrupt) and v4 (blocked) sit immediately before it in the stream.
       const v5region = await rangeGet(port, `/api/v1/archives/${corrupt.archiveId}/versions/5/content`, 1000, 1511);
-      check(v5region.status === 206 && v5region.body.equals(corrupt.contentByVersion.get(5)!.slice(1000, 1512)),
+      check(v5region.status === 206 && v5region.body.equals(corrupt.contentByVersion.get(5)!.sliceSync(1000, 1512)),
         'headline isolation: branch v5 from good ancestor v1 reads its replaced region correctly');
     });
 
@@ -529,13 +578,62 @@ async function main(): Promise<number> {
       check(v2?.version?.status === 'corrupt' && v2.version.reason === 'RECORD_TRUNCATED',
         'trunc archive: cut last record recorded corrupt/RECORD_TRUNCATED', v2?.version);
       const r1 = await rangeGet(port, `/api/v1/archives/${trunc.archiveId}/versions/1/content`, 0, 4095);
-      check(r1.status === 206 && r1.body.equals(trunc.contentByVersion.get(1)!.slice(0, 4096)),
+      check(r1.status === 206 && r1.body.equals(trunc.contentByVersion.get(1)!.sliceSync(0, 4096)),
         'trunc archive: preserved v1 range read exact');
       const r2 = await httpRequest(port, 'GET', `/api/v1/archives/${trunc.archiveId}/versions/2/content`);
       check(r2.status === 409, 'trunc archive: incomplete v2 content is unreadable', r2.status);
 
       await abortMidUpload(port);
       await pauseAndResume(port, pause);
+    });
+
+    // ---- Phase 5b: short-frame resync and offline/online parity -----------
+    await phase('short-frame resync: missing trailer vs last-frame truncation', async () => {
+      // Offline engine (the same FrameReader behind `labarc inspect`) first.
+      const offline = await scanOffline(resync);
+      const offlineById = new Map<number, ScannerRow>(offline.map((r) => [r.versionId, r]));
+      check(offline.length === 8, 'offline scanner lists all 8 frames despite damage', offline.length);
+
+      const up = await uploadChunks(port, resync.archiveId, resync.chunks);
+      check(up.status === 200, 'resync archive upload completes (damaged frames isolated)', up.status);
+      const s = up.report?.summary;
+      check(s?.recordCount === 8 && s?.readable === 4 && s?.corrupt === 4 && s?.malformed === 0,
+        'resync summary readable=4 corrupt=4 (later records keep being located)', s);
+
+      for (const exp of resync.expectations) {
+        const detail = await getJson(port, `/api/v1/archives/${resync.archiveId}/versions/${exp.versionId}`);
+        const v = detail?.version;
+        check(!!v && v.status === exp.status,
+          `resync v${exp.versionId} status=${exp.status}`, v?.status);
+        if (exp.reason) {
+          check(v?.reason === exp.reason, `resync v${exp.versionId} reason=${exp.reason}`, v?.reason);
+        }
+        // Online and offline classification must agree for every version.
+        const off = offlineById.get(exp.versionId);
+        if (exp.reason) {
+          check(off?.reason === exp.reason,
+            `offline/online parity v${exp.versionId}: ${off?.reason} === ${exp.reason}`, off?.reason);
+        } else {
+          check(off !== undefined && off.reason === undefined,
+            `offline/online parity v${exp.versionId}: both readable`, off);
+        }
+      }
+
+      // Recovered branches after damaged frames still serve exact content.
+      for (const vid of [1, 3, 5, 7]) {
+        const exp = resync.expectations.find((e) => e.versionId === vid)!;
+        const dl = await downloadCrc(port, `/api/v1/archives/${resync.archiveId}/versions/${vid}/content`);
+        check(dl.status === 200 && dl.crc === (exp.contentCrc! >>> 0) && dl.length === exp.restoredSize,
+          `resync recovered v${vid} full content CRC matches`, { status: dl.status });
+      }
+      // Damaged records are all unreadable with the right reason classes.
+      for (const [vid, reason] of [[2, 'MISSING_TRAILER_CHECKSUM'], [4, 'MISSING_TRAILER_CHECKSUM'],
+        [6, 'MISSING_TRAILER_CHECKSUM'], [8, 'RECORD_TRUNCATED']] as Array<[number, string]>) {
+        const r = await httpRequest(port, 'GET', `/api/v1/archives/${resync.archiveId}/versions/${vid}/content`);
+        const body = JSON.parse(r.body.toString('utf8'));
+        check(r.status === 409 && body.error?.reason === reason,
+          `resync v${vid} refused 409/${reason}`, { http: r.status, reason: body.error?.reason });
+      }
     });
 
     // ---- Phase 6: restart persistence --------------------------------------
@@ -551,7 +649,7 @@ async function main(): Promise<number> {
 
       const list = await getJson(p2, '/api/v1/archives');
       const ids = (list?.archives ?? []).map((a: any) => a.id);
-      for (const id of ['replay-good', 'replay-corrupt', 'replay-trunc', 'replay-abort', 'replay-pause']) {
+      for (const id of ['replay-good', 'replay-corrupt', 'replay-trunc', 'replay-abort', 'replay-pause', 'replay-resync']) {
         check(ids.includes(id), `archive ${id} still listed after restart (original archive no longer present)`, ids);
       }
 
@@ -562,7 +660,7 @@ async function main(): Promise<number> {
       check(dl1.status === 200 && dl1.crc === good.expectations[0].contentCrc! >>> 0,
         'good v1 full CRC after restart matches', dl1.crc?.toString(16));
       const deep = await rangeGet(p2, '/api/v1/archives/replay-good/versions/25/content', 0, 4095);
-      check(deep.status === 206 && deep.body.equals(good.contentByVersion.get(25)!.slice(0, 4096)),
+      check(deep.status === 206 && deep.body.equals(good.contentByVersion.get(25)!.sliceSync(0, 4096)),
         'deep chain v25 range after restart exact');
 
       const v4 = await httpRequest(p2, 'GET', '/api/v1/archives/replay-corrupt/versions/4/content');
@@ -570,18 +668,29 @@ async function main(): Promise<number> {
       check(v4.status === 409 && v4json.error?.status === 'blocked' && v4json.error?.rootCause?.versionId === 3,
         'corrupt/blocked classification survives restart', v4json.error);
       const v5 = await rangeGet(p2, '/api/v1/archives/replay-corrupt/versions/5/content', 1000, 1511);
-      check(v5.status === 206 && v5.body.equals(corrupt.contentByVersion.get(5)!.slice(1000, 1512)),
+      check(v5.status === 206 && v5.body.equals(corrupt.contentByVersion.get(5)!.sliceSync(1000, 1512)),
         'good branch v5 range survives restart and stays exact');
       const v3 = await httpRequest(p2, 'GET', '/api/v1/archives/replay-corrupt/versions/3/content');
       check(v3.status === 409 && JSON.parse(v3.body.toString()).error?.reason === 'COMPRESSED_DATA_TRUNCATED',
         'corrupt reason survives restart');
 
       const t1 = await rangeGet(p2, '/api/v1/archives/replay-trunc/versions/1/content', 0, 2047);
-      check(t1.status === 206 && t1.body.equals(trunc.contentByVersion.get(1)!.slice(0, 2048)),
+      check(t1.status === 206 && t1.body.equals(trunc.contentByVersion.get(1)!.sliceSync(0, 2048)),
         'trunc archive v1 content survives restart');
       const t2 = await getJson(p2, '/api/v1/archives/replay-trunc/versions/2');
       check(t2?.version?.status === 'corrupt' && t2.version.reason === 'RECORD_TRUNCATED',
         'trunc archive unreadable status survives restart');
+
+      // Resync classifications and recovered content survive restart.
+      const r8 = await getJson(p2, '/api/v1/archives/replay-resync/versions/8');
+      check(r8?.version?.status === 'corrupt' && r8.version.reason === 'RECORD_TRUNCATED',
+        'resync last-frame truncation survives restart');
+      const r2 = await getJson(p2, '/api/v1/archives/replay-resync/versions/2');
+      check(r2?.version?.reason === 'MISSING_TRAILER_CHECKSUM',
+        'resync missing-trailer reason survives restart');
+      const r7 = await rangeGet(p2, '/api/v1/archives/replay-resync/versions/7/content', 0, 31);
+      check(r7.status === 206 && r7.body.equals(resync.contentByVersion.get(7)!.sliceSync(0, 32)),
+        'resync recovered branch v7 content survives restart');
 
       const st = await getJson(p2, '/api/v1/archives/replay-good/storage');
       check(st.logicalBytes <= STORAGE_LIMIT_BYTES,

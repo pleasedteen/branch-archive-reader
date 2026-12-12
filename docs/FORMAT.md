@@ -61,7 +61,12 @@ RecordBody:
 | 48 | 4 | flags | 保留，必须为 `0` |
 | 52 | 4 | headerCrc32 | 对头部字节 `[0,52)` 的 CRC-32 |
 
-`frameLength` 必须恰好等于 `56 + payloadLength + 4`。若帧体短于该值且已能读到头部，服务按 `MISSING_TRAILER_CHECKSUM`（缺少末尾校验）或 `RECORD_TRUNCATED`（上传流中途断开）记录该版本不可读。
+`frameLength` 必须恰好等于 `56 + payloadLength + 4`。若帧体短于该值，读取端（在线服务与离线 `inspect` 共用同一套流式帧扫描器 `FrameReader`）按下面的规则区分两类尾部故障，并在有界窗口内重新定位后续帧：
+
+- **能在后面定位到下一个帧前缀**（一个自校验 CRC 合法的 56 字节记录头）：判定为 `MISSING_TRAILER_CHECKSUM`（正文仅差 0..3 字节、缺少末尾校验），该版本记为不可读，**扫描器跳到后继帧继续解析**，因此损坏记录之后仍可定位的版本照常检查、读取。
+- **源在窗口/文件结束前都找不到后继帧**：判定为 `RECORD_TRUNCATED`（上传或文件本身在最后一帧中途被截断），解析到此终止。
+
+对“帧体只比声明短 0..3 字节”的歧义情形，区分依据正是“后面是否还能定位到帧”，因此在线归档读取与离线检查给出完全一致的结论。客户端中途断连（`ECONNRESET`/aborted）属于上传中止：已提交版本保留，被截断的那一帧作为 malformed 处理、不作为损坏版本暴露（区别于字节流干净结束的 `RECORD_TRUNCATED`）。
 
 ### 3.2 payload 语义
 
@@ -111,7 +116,8 @@ u32 opCount
 
 - 记录按帧边界独立解析；一条 `corrupt` 记录之后、从**完好祖先**派生的分支（parent 指向更早的 readable 版本）照常验证、读取。
 - 父版本为 `corrupt` 时，其子 DELTA 标记 `blocked`，与版本自身损坏明确区分；父链继续向上的 `blocked` 会把根因传递到最初的 `corrupt` 版本。
-- 上传在最后一条记录中途断开：此前已提交的 readable/corrupt 版本均保留；能识别 versionId 的半截记录记为 `corrupt/RECORD_TRUNCATED`，否则计入上传报告的 `malformed`。
+- 上传在最后一条记录中途断开：此前已提交的 readable/corrupt 版本均保留；字节流干净结束时，能识别 versionId 的半截记录记为 `corrupt/RECORD_TRUNCATED`，否则计入上传报告的 `malformed`；客户端断连导致的半截帧计入 `malformed`（不暴露为版本）。
+- 短帧之后仍可定位的记录会被恢复继续解析（`MISSING_TRAILER_CHECKSUM` + resync），所以一条损坏记录不会让其后的完好版本丢失。
 - 所有状态写入服务数据目录的 JSON 文件，重启后依然可查询。
 
 ## 6. 存储布局（服务端实现约定）
@@ -132,6 +138,7 @@ u32 opCount
   生成 256 MiB 近不可压缩 FULL（确定性伪随机字节，RAW）+ 24 个跨祖先拓扑的 DELTA（每个新增明文 ≤ 64 KiB，循环使用 INSERT/DELETE/REPLACE）。
 - `--profile corrupt`：11 个版本的损坏对照矩阵（含第 5 节全部关键类别与隔离分支）。
 - `--profile trunc`：完整 v1 + 中途截断的 v2 帧。
-- `node dist/cli.js inspect <file.labarc>`：逐帧打印头部与各项 CRC/长度校验。
+- `--profile resync`：短帧重同步矩阵，覆盖缺尾部校验（后继帧可定位、继续解析）与最后一帧中途截断两类，包含 RAW 0 字节 payload 边界。
+- `node dist/cli.js inspect <file.labarc>`：以与在线服务相同的 `FrameReader` 流式逐帧打印头部与各项 CRC/长度校验，标注 `MISSING_TRAILER_CHECKSUM`/`RECORD_TRUNCATED` 及重同步跳过节拍；整个过程定长窗口读取，不把归档整体载入内存。
 
-生成器与服务共用 `src/format.ts`、`src/delta.ts`，保证规范、写入、读取三者一致。
+生成器与服务共用 `src/format.ts`、`src/delta.ts`，扫描与校验共用 `src/scanner.ts`、`src/verify.ts`，保证规范、写入、离线检查、在线读取四者一致。

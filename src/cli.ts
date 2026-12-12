@@ -2,38 +2,51 @@
 /**
  * labarc command-line reference tool.
  *
- *   node dist/cli.js create --profile good|corrupt|trunc --out <file.labarc>
+ *   node dist/cli.js create --profile good|corrupt|trunc|resync --out <file.labarc>
  *   node dist/cli.js inspect <file.labarc>
  *
- * `create --profile good` produces the same 256 MiB + 24 derived storage-limit
- * archive used by the replay command, as a standalone file you can upload with
- * curl, e.g.:
- *   curl -X PUT --data-binary @good.labarc http://127.0.0.1:8787/api/v1/archives/demo/archive
+ * `inspect` streams the file through the same FrameReader/FrameSink state
+ * machine the online service uses (FileByteSource, fixed-size windows), so its
+ * verdict for every record — including MISSING_TRAILER_CHECKSUM vs
+ * RECORD_TRUNCATED and recovery of records after a damaged frame — matches the
+ * upload path byte for byte. A 256 MiB archive is inspected without ever being
+ * loaded into memory.
+ *
+ * `create --profile good` produces the 256 MiB + 24 derived storage-limit
+ * archive as a standalone file you can upload with curl.
  */
 import fs from 'node:fs';
+import fssync from 'node:fs';
 import path from 'node:path';
-import { crc32 } from './crc';
+import { Crc32Hasher } from './crc';
 import {
   ARCHIVE_HEADER_FIXED_SIZE,
-  FRAME_PREFIX_SIZE,
   RECORD_HEADER_SIZE,
   TRAILER_SIZE,
   parseArchiveHeaderFixed,
   parseRecordHeader,
 } from './format';
-import { buildCorruptArchive, buildGoodArchive, buildTruncatedTailArchive } from './builder';
+import { FileByteSource } from './source';
+import { FrameReader, type FrameSink } from './scanner';
+import {
+  buildCorruptArchive,
+  buildGoodArchive,
+  buildResyncArchive,
+  buildTruncatedTailArchive,
+} from './builder';
 
 function usage(): void {
   console.log(`labarc — LABARC/1 archive tool
 
 Usage:
-  node dist/cli.js create --profile <good|corrupt|trunc> --out <file>
+  node dist/cli.js create --profile <good|corrupt|trunc|resync> --out <file>
   node dist/cli.js inspect <file>
 
 Profiles:
   good     256 MiB near-incompressible FULL + 24 derived versions (<=64 KiB new each)
   corrupt  corruption isolation matrix (truncated deflate / bad checksums / size mismatch)
   trunc    one good version plus a record cut mid-frame
+  resync   short records (missing trailer vs last-frame truncation) with recoverable successors
 `);
 }
 
@@ -65,9 +78,11 @@ async function cmdCreate(args: string[]): Promise<number> {
       ? buildCorruptArchive()
       : profile === 'trunc'
         ? buildTruncatedTailArchive()
-        : null;
+        : profile === 'resync'
+          ? buildResyncArchive()
+          : null;
   if (!built) {
-    console.error(`error: unknown profile '${profile}' (want good|corrupt|trunc)`);
+    console.error(`error: unknown profile '${profile}' (want good|corrupt|trunc|resync)`);
     return 2;
   }
   const total = built.chunks.reduce((a, c) => a + c.length, 0);
@@ -89,60 +104,170 @@ async function cmdCreate(args: string[]): Promise<number> {
   return 0;
 }
 
-function cmdInspect(file: string): number {
-  const buf = fs.readFileSync(file);
-  if (buf.length < ARCHIVE_HEADER_FIXED_SIZE) {
-    console.error('file too small to be a LABARC archive');
-    return 1;
+interface InspectRow {
+  seq: number;
+  versionId: number;
+  recordType: number;
+  parentId: number;
+  restoredSize: number;
+  codec: number;
+  payloadLength: number;
+  status: string;
+  reason?: string;
+  hdrCrc: boolean;
+  frameCrc: boolean;
+  payloadCrc: boolean;
+  lengthOk: boolean;
+  resyncGap?: number;
+  expectedPayloadCrc?: number;
+}
+
+/** Streaming sink that checksums payloads in windows and records one row per frame. */
+class InspectSink implements FrameSink {
+  readonly rows: InspectRow[] = [];
+  malformed = 0;
+  private frameHasher = new Crc32Hasher();
+  private payloadHasher = new Crc32Hasher();
+  private row: InspectRow | null = null;
+
+  async onFrameStart(
+    sequence: number,
+    frameLength: number,
+    header: ReturnType<typeof parseRecordHeader>,
+    headerBytes: Buffer,
+  ): Promise<void> {
+    this.frameHasher = new Crc32Hasher();
+    this.payloadHasher = new Crc32Hasher();
+    // Frame CRC covers header + payload.
+    this.frameHasher.update(headerBytes);
+    const expectedLen = RECORD_HEADER_SIZE + header.payloadLength + TRAILER_SIZE;
+    this.row = {
+      seq: sequence,
+      versionId: header.versionId,
+      recordType: header.recordType,
+      parentId: header.parentId,
+      restoredSize: header.restoredSize,
+      codec: header.codec,
+      payloadLength: header.payloadLength,
+      status: 'readable?',
+      hdrCrc: header.headerCrcValid,
+      frameCrc: false,
+      payloadCrc: false,
+      lengthOk: frameLength === expectedLen,
+      expectedPayloadCrc: header.payloadCrc32 >>> 0,
+    };
   }
-  let header;
+
+  async onPayloadChunk(chunk: Buffer): Promise<void> {
+    this.frameHasher.update(chunk);
+    this.payloadHasher.update(chunk);
+  }
+
+  async onFrameEnd(_sequence: number, trailer: Buffer): Promise<void> {
+    const row = this.row;
+    this.row = null;
+    if (!row) return;
+    row.frameCrc = (trailer.readUInt32LE(0) >>> 0) === (this.frameHasher.digest() >>> 0);
+    row.payloadCrc = (this.payloadHasher.digest() >>> 0) === row.expectedPayloadCrc;
+    row.status = row.hdrCrc && row.frameCrc && row.payloadCrc && row.lengthOk ? 'ok' : 'corrupt';
+    this.rows.push(row);
+  }
+
+  async onShort(event: {
+    sequence: number;
+    frameLength: number;
+    partialHeader: Buffer;
+    header?: ReturnType<typeof parseRecordHeader>;
+    reason: string;
+    resynchronized: boolean;
+    gapBytes: number;
+    connectionAborted?: boolean;
+  }): Promise<void> {
+    const h = event.header;
+    this.rows.push({
+      seq: event.sequence,
+      versionId: h?.versionId ?? 0,
+      recordType: h?.recordType ?? 0,
+      parentId: h?.parentId ?? 0,
+      restoredSize: h?.restoredSize ?? 0,
+      codec: h?.codec ?? 0,
+      payloadLength: h?.payloadLength ?? 0,
+      status: 'corrupt',
+      reason: event.reason,
+      hdrCrc: h?.headerCrcValid ?? false,
+      frameCrc: false,
+      payloadCrc: false,
+      lengthOk: false,
+      resyncGap: event.gapBytes,
+    });
+    if (!event.resynchronized) this.malformed += 1;
+  }
+
+  async onPrefixTruncated(sequence: number, bytes: number): Promise<void> {
+    this.malformed += 1;
+    console.log(`  [seq ${sequence}] TRUNCATED frame prefix (${bytes} byte tail)`);
+  }
+
+  async onBadPrefix(sequence: number, frameLength: number, message: string): Promise<void> {
+    this.malformed += 1;
+    console.log(`  [seq ${sequence}] BAD FRAME PREFIX len=${frameLength}: ${message}`);
+  }
+
+  async onEnd(): Promise<void> {
+    /* done */
+  }
+}
+
+async function cmdInspect(file: string): Promise<number> {
+  const stat = fs.statSync(file);
+  const fd = fssync.openSync(file, 'r');
   try {
-    header = parseArchiveHeaderFixed(buf.subarray(0, ARCHIVE_HEADER_FIXED_SIZE));
-  } catch (err) {
-    console.error('bad archive header:', (err as Error).message);
-    return 1;
-  }
-  const label = buf.subarray(ARCHIVE_HEADER_FIXED_SIZE, header.totalLength).toString('utf8');
-  console.log(`LABARC/1 archive: ${file}`);
-  console.log(`  label: ${label}`);
-  console.log(`  createdAt: ${new Date(header.createdAtMs).toISOString()}`);
-  let pos = header.totalLength;
-  let seq = 0;
-  while (pos < buf.length) {
-    if (buf.length - pos < FRAME_PREFIX_SIZE) {
-      console.log(`  [seq ${seq}] TRUNCATED frame prefix (${buf.length - pos} bytes left)`);
-      break;
+    const fixedBuf = Buffer.alloc(ARCHIVE_HEADER_FIXED_SIZE);
+    const read = fssync.readSync(fd, fixedBuf, 0, ARCHIVE_HEADER_FIXED_SIZE, 0);
+    if (read < ARCHIVE_HEADER_FIXED_SIZE) {
+      console.error('file too small to be a LABARC archive');
+      return 1;
     }
-    const frameLength = buf.readUInt32LE(pos);
-    pos += FRAME_PREFIX_SIZE;
-    if (pos + frameLength > buf.length) {
-      console.log(`  [seq ${seq}] frame declares ${frameLength} bytes but only ${buf.length - pos} remain -> RECORD_TRUNCATED`);
-      break;
-    }
-    const body = buf.subarray(pos, pos + frameLength);
-    pos += frameLength;
+    let header;
     try {
-      const h = parseRecordHeader(body.subarray(0, RECORD_HEADER_SIZE));
-      const expectedLen = RECORD_HEADER_SIZE + h.payloadLength + TRAILER_SIZE;
-      const lengthOk = frameLength === expectedLen;
-      const payload = body.subarray(RECORD_HEADER_SIZE, RECORD_HEADER_SIZE + h.payloadLength);
-      const trailer = body.subarray(RECORD_HEADER_SIZE + h.payloadLength, expectedLen);
-      const frameCrcOk = trailer.length === TRAILER_SIZE &&
-        trailer.readUInt32LE(0) === (crc32(body.subarray(0, body.length - TRAILER_SIZE)) >>> 0);
-      const payloadCrcOk = (crc32(payload) >>> 0) === (h.payloadCrc32 >>> 0);
-      console.log(
-        `  [seq ${seq}] v${h.versionId} ${h.recordType === 1 ? 'FULL ' : 'DELTA'} parent=${h.parentId} ` +
-        `size=${h.restoredSize} codec=${h.codec} payload=${h.payloadLength} ` +
-        `hdrCrc=${h.headerCrcValid ? 'ok' : 'BAD'} frameCrc=${frameCrcOk ? 'ok' : 'BAD'} ` +
-        `payloadCrc=${payloadCrcOk ? 'ok' : 'BAD'} len=${lengthOk ? 'ok' : 'MISMATCH'}`,
-      );
+      header = parseArchiveHeaderFixed(fixedBuf);
     } catch (err) {
-      console.log(`  [seq ${seq}] unparsable record: ${(err as Error).message}`);
+      console.error('bad archive header:', (err as Error).message);
+      return 1;
     }
-    seq += 1;
+    const labelBuf = Buffer.alloc(header.labelLength);
+    fssync.readSync(fd, labelBuf, 0, header.labelLength, ARCHIVE_HEADER_FIXED_SIZE);
+    const label = labelBuf.toString('utf8');
+
+    console.log(`LABARC/1 archive: ${file}`);
+    console.log(`  file size: ${stat.size} bytes (streamed, not buffered)`);
+    console.log(`  label: ${label}`);
+    console.log(`  createdAt: ${new Date(header.createdAtMs).toISOString()}`);
+
+    const source = new FileByteSource(fd, stat.size);
+    // Skip the already-read archive header so the scanner starts at frame 1.
+    await source.seek(header.totalLength);
+    const reader = new FrameReader(source);
+    const sink = new InspectSink();
+    await reader.run(sink);
+
+    for (const row of sink.rows) {
+      const kind = row.recordType === 1 ? 'FULL ' : row.recordType === 2 ? 'DELTA' : '?????';
+      const verdict = row.reason
+        ? `${row.status}/${row.reason}${row.resyncGap ? ` (resync gap=${row.resyncGap})` : ''}`
+        : row.status;
+      console.log(
+        `  [seq ${String(row.seq).padStart(2)}] v${String(row.versionId).padStart(2)} ${kind} parent=${String(row.parentId).padStart(2)} ` +
+        `size=${String(row.restoredSize).padStart(12)} codec=${row.codec} payload=${row.payloadLength} ` +
+        `hdrCrc=${row.hdrCrc ? 'ok' : 'BAD'} frameCrc=${row.frameCrc ? 'ok' : 'BAD'} ` +
+        `payloadCrc=${row.payloadCrc ? 'ok' : 'BAD'} len=${row.lengthOk ? 'ok' : 'MISMATCH'} -> ${verdict}`,
+      );
+    }
+    console.log(`inspected ${sink.rows.length} record frame(s), ${sink.malformed} terminal framing problem(s), stream ends at ${reader.bytesConsumed() + header.totalLength}/${stat.size} bytes`);
+    return 0;
+  } finally {
+    fssync.closeSync(fd);
   }
-  console.log(`inspected ${seq} record frame(s), stream ends at ${pos}/${buf.length} bytes`);
-  return 0;
 }
 
 async function main(): Promise<number> {

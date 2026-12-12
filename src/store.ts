@@ -15,6 +15,8 @@ import fs from 'node:fs/promises';
 import fssync from 'node:fs';
 import path from 'node:path';
 import type { RecordStatus, ReasonCode } from './format';
+import { BlobHandlePool } from './blobio';
+import { crc32 } from './crc';
 
 export interface BlockedBy {
   versionId: number;
@@ -82,13 +84,23 @@ export interface StorageStats {
 
 const JSON_SUFFIX = '.json';
 
+/**
+ * Default resident cache for *small* blobs. Large FULL payloads are never
+ * cached in memory; they are read through the BlobHandlePool in fixed windows,
+ * which keeps the service peak RSS bounded regardless of the 256 MiB root.
+ */
+const DEFAULT_CACHE_BYTES = 8 * 1024 * 1024;
+/** Blobs at or above this size bypass the in-memory cache entirely. */
+export const BLOB_MEMORY_LIMIT = 1 * 1024 * 1024;
+
 export class Store {
   readonly rootDir: string;
   private readonly blobCache = new Map<string, { buf: Buffer; size: number }>();
   private cachedBytes = 0;
   private readonly maxCacheBytes: number;
+  readonly handles = new BlobHandlePool();
 
-  constructor(rootDir: string, maxCacheBytes = 512 * 1024 * 1024) {
+  constructor(rootDir: string, maxCacheBytes: number = DEFAULT_CACHE_BYTES) {
     this.rootDir = path.resolve(rootDir);
     this.maxCacheBytes = maxCacheBytes;
   }
@@ -206,17 +218,98 @@ export class Store {
     await this.atomicWriteJson(this.versionMetaPath(meta.archiveId, meta.versionId), meta);
   }
 
-  /** Persist a verified payload blob atomically. */
+  /**
+   * Open a temp blob file for streaming ingestion. The caller writes verified
+   * payload chunks through the returned handle, then calls commitBlobStream()
+   * to atomically publish the file. Nothing frame-sized is buffered in memory.
+   */
+  async openBlobStream(archiveId: string, versionId: number): Promise<{
+    fh: fssync.promises.FileHandle;
+    tmpPath: string;
+    write: (chunk: Buffer) => Promise<void>;
+    bytesWritten: () => number;
+  }> {
+    await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
+    const tmpPath = path.join(this.tmpDir(archiveId), `v${versionId}.${process.pid}.${Date.now()}.tmp`);
+    // 'w+' so the same handle can stream writes and then serve the windowed
+    // content-CRC read-back used to verify a large RAW FULL without reloading.
+    const fh = await fssync.promises.open(tmpPath, 'w+');
+    let bytesWritten = 0;
+    return {
+      fh,
+      tmpPath,
+      write: async (chunk: Buffer): Promise<void> => {
+        if (chunk.length === 0) return;
+        await fh.write(chunk);
+        bytesWritten += chunk.length;
+      },
+      bytesWritten: () => bytesWritten,
+    };
+  }
+
+  /** Publish a streamed temp blob and optionally cache small payloads. */
+  async commitBlobStream(
+    archiveId: string,
+    versionId: number,
+    stream: { fh: fssync.promises.FileHandle; tmpPath: string },
+    payloadLength: number,
+  ): Promise<string> {
+    await stream.fh.sync();
+    await stream.fh.close();
+    const finalPath = this.blobPath(archiveId, versionId);
+    await fs.rename(stream.tmpPath, finalPath);
+    if (payloadLength <= BLOB_MEMORY_LIMIT) {
+      const buf = await fs.readFile(finalPath);
+      this.blobCache.set(this.cacheKey(archiveId, versionId), { buf, size: buf.length });
+      this.cachedBytes += buf.length;
+      this.evictCache();
+    }
+    return path.relative(this.archiveDir(archiveId), finalPath);
+  }
+
+  /** Persist a verified payload blob atomically (small in-memory payloads). */
   async writeBlob(archiveId: string, versionId: number, payload: Buffer): Promise<string> {
     await fs.mkdir(this.blobsDir(archiveId), { recursive: true });
     const finalPath = this.blobPath(archiveId, versionId);
     const tmpPath = path.join(this.tmpDir(archiveId), `v${versionId}.${process.pid}.${Date.now()}.tmp`);
     await fs.writeFile(tmpPath, payload);
     await fs.rename(tmpPath, finalPath);
-    this.blobCache.set(this.cacheKey(archiveId, versionId), { buf: payload, size: payload.length });
-    this.cachedBytes += payload.length;
-    this.evictCache();
+    if (payload.length <= BLOB_MEMORY_LIMIT) {
+      this.blobCache.set(this.cacheKey(archiveId, versionId), { buf: payload, size: payload.length });
+      this.cachedBytes += payload.length;
+      this.evictCache();
+    }
     return path.relative(this.archiveDir(archiveId), finalPath);
+  }
+
+  /**
+   * Open a blob for windowed reads. Small blobs may be served from the memory
+   * LRU; large blobs always go through the descriptor pool. Returns the source
+   * plus a release hook.
+   */
+  async openBlobSource(archiveId: string, versionId: number, size: number): Promise<{
+    readWindow: (start: number, length: number) => Promise<Buffer>;
+    crcWindow: (start: number, length: number) => Promise<number>;
+    close: () => Promise<void>;
+  }> {
+    const key = this.cacheKey(archiveId, versionId);
+    const cached = this.blobCache.get(key);
+    if (cached) {
+      return {
+        readWindow: async (start: number, length: number) =>
+          Buffer.from(cached.buf.subarray(start, start + length)),
+        crcWindow: async (start: number, length: number) =>
+          crc32(cached.buf.subarray(start, start + length)) >>> 0,
+        close: async () => { /* memory source */ },
+      };
+    }
+    const blobPath = this.blobPath(archiveId, versionId);
+    const src = await this.handles.acquire(blobPath, size);
+    return {
+      readWindow: (start: number, length: number) => src.read(start, length),
+      crcWindow: (start: number, length: number) => src.crc32(start, length),
+      close: async () => { /* pooled descriptor */ },
+    };
   }
 
   async readBlob(archiveId: string, versionId: number): Promise<Buffer> {
@@ -224,9 +317,11 @@ export class Store {
     const cached = this.blobCache.get(key);
     if (cached) return cached.buf;
     const buf = await fs.readFile(this.blobPath(archiveId, versionId));
-    this.blobCache.set(key, { buf, size: buf.length });
-    this.cachedBytes += buf.length;
-    this.evictCache();
+    if (buf.length <= BLOB_MEMORY_LIMIT) {
+      this.blobCache.set(key, { buf, size: buf.length });
+      this.cachedBytes += buf.length;
+      this.evictCache();
+    }
     return buf;
   }
 
@@ -261,6 +356,7 @@ export class Store {
 
   async deleteArchive(archiveId: string): Promise<void> {
     this.evictArchive(archiveId);
+    await this.handles.closeAll();
     await fs.rm(this.archiveDir(archiveId), { recursive: true, force: true });
   }
 

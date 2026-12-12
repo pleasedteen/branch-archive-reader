@@ -17,8 +17,14 @@
  *
  * Offsets are evaluated sequentially: a later op sees the buffer produced by
  * the earlier ops of the same delta.
+ *
+ * The segmented content model is source-backed: a 256 MiB FULL root stays in
+ * its blob file behind a FileBlobSource, while delta splices add only small
+ * in-memory Buffer segments. Range reads, whole-content CRC and HTTP streaming
+ * all walk the sources without materializing the full restored content, which
+ * keeps single-process peak RSS independent of the archive size.
  */
-import { Crc32Hasher } from './crc';
+import { crc32, Crc32Hasher } from './crc';
 import { FormatError, REASON } from './format';
 
 export const OPS_VERSION = 1;
@@ -107,10 +113,53 @@ export function decodeOps(buf: Buffer): Op[] {
   return ops;
 }
 
+/**
+ * A byte source behind a segment. Buffer segments are zero-copy views; file
+ * segments read their slices lazily so a 256 MiB on-disk FULL payload is never
+ * resident as one buffer. Delta splices only ever create small Buffer
+ * segments; the large root keeps its FileBlobSource for the whole chain.
+ */
+export interface SegmentSource {
+  /** Read [start, start+length) as a fresh buffer. */
+  read(start: number, length: number): Promise<Buffer> | Buffer;
+  /** CRC-32 of [start, start+length), computed incrementally. */
+  crc32(start: number, length: number): Promise<number> | number;
+  /** Stream [start, start+length) to a writable in fixed pieces. */
+  writeRange(
+    writable: { write(chunk: Buffer): boolean; once(event: 'drain', cb: () => void): unknown },
+    start: number,
+    length: number,
+  ): Promise<void>;
+}
+
+/** In-memory source wrapping one Buffer (small segments / tests / CLI). */
+export class BufferSegmentSource implements SegmentSource {
+  constructor(readonly buf: Buffer) {}
+
+  read(start: number, length: number): Buffer {
+    return Buffer.from(this.buf.subarray(start, start + length));
+  }
+
+  crc32(start: number, length: number): number {
+    return crc32(this.buf.subarray(start, start + length)) >>> 0;
+  }
+
+  async writeRange(
+    writable: { write(chunk: Buffer): boolean; once(event: 'drain', cb: () => void): unknown },
+    start: number,
+    length: number,
+  ): Promise<void> {
+    const chunk = this.buf.subarray(start, start + length);
+    if (!writable.write(chunk)) {
+      await new Promise<void>((resolve) => writable.once('drain', () => resolve()));
+    }
+  }
+}
+
 export interface Segment {
-  /** Backing buffer (may be shared). */
-  buf: Buffer;
-  /** Start offset within buf. */
+  /** Backing source (shared Buffer view or a file-backed blob). */
+  src: SegmentSource;
+  /** Start offset within the source. */
   start: number;
   /** View length. */
   len: number;
@@ -128,9 +177,13 @@ export class SegmentedContent {
   size = 0;
 
   static fromBuffer(buf: Buffer): SegmentedContent {
+    return SegmentedContent.fromSource(new BufferSegmentSource(buf), buf.length);
+  }
+
+  static fromSource(src: SegmentSource, size: number): SegmentedContent {
     const c = new SegmentedContent();
-    if (buf.length > 0) c.segments.push({ buf, start: 0, len: buf.length });
-    c.size = buf.length;
+    if (size > 0) c.segments.push({ src, start: 0, len: size });
+    c.size = size;
     return c;
   }
 
@@ -155,8 +208,8 @@ export class SegmentedContent {
       if (offset <= acc + s.len) {
         const local = offset - acc;
         if (local === 0 || local === s.len) return;
-        const left: Segment = { buf: s.buf, start: s.start, len: local };
-        const right: Segment = { buf: s.buf, start: s.start + local, len: s.len - local };
+        const left: Segment = { src: s.src, start: s.start, len: local };
+        const right: Segment = { src: s.src, start: s.start + local, len: s.len - local };
         this.segments.splice(i, 1, left, right);
         return;
       }
@@ -174,7 +227,7 @@ export class SegmentedContent {
         this.splitAt(op.offset);
         const i = this.boundaryIndex(op.offset);
         if (op.data.length > 0) {
-          this.segments.splice(i, 0, { buf: op.data, start: 0, len: op.data.length });
+          this.segments.splice(i, 0, { src: new BufferSegmentSource(op.data), start: 0, len: op.data.length });
         }
         this.size += op.data.length;
       } else if (op.kind === OP_DELETE) {
@@ -206,7 +259,7 @@ export class SegmentedContent {
         this.size -= oldLen;
         const i = this.boundaryIndex(op.offset);
         if (op.data.length > 0) {
-          this.segments.splice(i, 0, { buf: op.data, start: 0, len: op.data.length });
+          this.segments.splice(i, 0, { src: new BufferSegmentSource(op.data), start: 0, len: op.data.length });
         }
         this.size += op.data.length;
       }
@@ -240,51 +293,142 @@ export class SegmentedContent {
   }
 
   /** Materialize a range as a fresh Buffer (copies only the requested bytes). */
-  slice(start: number, endExclusive: number): Buffer {
+  async slice(start: number, endExclusive: number): Promise<Buffer> {
     const spans = this.spans(start, endExclusive);
+    if (spans.length === 0) return Buffer.alloc(0);
     if (spans.length === 1) {
       const sp = spans[0];
       const s = this.segments[sp.segmentIndex];
-      return Buffer.from(s.buf.subarray(s.start + sp.localStart, s.start + sp.localStart + sp.length));
+      return s.src.read(s.start + sp.localStart, sp.length);
     }
     const out = Buffer.alloc(endExclusive - start);
     let written = 0;
     for (const sp of spans) {
       const s = this.segments[sp.segmentIndex];
-      s.buf.copy(out, written, s.start + sp.localStart, s.start + sp.localStart + sp.length);
+      const part = await s.src.read(s.start + sp.localStart, sp.length);
+      part.copy(out, written);
       written += sp.length;
     }
     return out;
   }
 
   /** CRC-32 of the whole restored content, segment by segment. */
-  crc32(): number {
-    const hasher = new Crc32Hasher();
+  async crc32(): Promise<number> {
+    let crc = 0;
     for (const s of this.segments) {
-      hasher.update(s.buf.subarray(s.start, s.start + s.len));
+      const part = await s.src.crc32(s.start, s.len);
+      crc = crc32Combine(crc, part, s.len);
     }
-    return hasher.digest();
+    return crc >>> 0;
   }
 
   /**
-   * Write [start, endExclusive) to a Writable, honoring backpressure.
-   * Returns when all bytes have been flushed.
+   * Write [start, endExclusive) to a Writable, honoring backpressure. Large
+   * file-backed segments are read in fixed windows, so RSS stays flat even for
+   * a 256 MiB root range.
    */
-  async writeRange(writable: { write(chunk: Buffer): boolean; once(event: 'drain', cb: () => void): unknown }, start: number, endExclusive: number): Promise<void> {
+  async writeRange(
+    writable: { write(chunk: Buffer): boolean; once(event: 'drain', cb: () => void): unknown },
+    start: number,
+    endExclusive: number,
+  ): Promise<void> {
     const spans = this.spans(start, endExclusive);
     for (const sp of spans) {
       const s = this.segments[sp.segmentIndex];
-      const chunk = s.buf.subarray(s.start + sp.localStart, s.start + sp.localStart + sp.length);
-      if (!writable.write(chunk)) {
-        await new Promise<void>((resolve) => writable.once('drain', () => resolve()));
-      }
+      await s.src.writeRange(writable, s.start + sp.localStart, sp.length);
     }
   }
 
-  /** Materialize the entire content (mainly for tests / CLI). */
-  toBuffer(): Buffer {
+  /** Materialize the entire content (small content / tests / CLI only). */
+  async toBuffer(): Promise<Buffer> {
     return this.slice(0, this.size);
   }
+
+  /**
+   * Synchronous slice for content that is fully Buffer-backed (the in-process
+   * builder/replay oracle). File-backed segments have no synchronous path;
+   * the service always uses the async `slice` instead.
+   */
+  sliceSync(start: number, endExclusive: number): Buffer {
+    const spans = this.spans(start, endExclusive);
+    if (spans.length === 0) return Buffer.alloc(0);
+    const out = Buffer.alloc(endExclusive - start);
+    let written = 0;
+    for (const sp of spans) {
+      const s = this.segments[sp.segmentIndex];
+      if (!(s.src instanceof BufferSegmentSource)) {
+        throw new Error('sliceSync called on non-memory content; use async slice()');
+      }
+      const part = (s.src as BufferSegmentSource).buf.subarray(
+        s.start + sp.localStart,
+        s.start + sp.localStart + sp.length,
+      );
+      part.copy(out, written);
+      written += sp.length;
+    }
+    return out;
+  }
+
+  /** Synchronous whole-content CRC for fully Buffer-backed oracle content. */
+  crc32Sync(): number {
+    const hasher = new Crc32Hasher();
+    for (const s of this.segments) {
+      if (!(s.src instanceof BufferSegmentSource)) {
+        throw new Error('crc32Sync called on non-memory content; use async crc32()');
+      }
+      hasher.update((s.src as BufferSegmentSource).buf.subarray(s.start, s.start + s.len));
+    }
+    return hasher.digest() >>> 0;
+  }
+}
+
+// CRC-32/ISO-HDLC GF(2) combination (zlib crc32_combine semantics), so whole-
+// content CRCs can be assembled from per-segment per-file digests.
+const GF2_DIM = 32;
+
+function gf2MatrixTimes(matrix: Uint32Array, vec: number): number {
+  let sum = 0;
+  let mut = vec;
+  let node = 0;
+  while (mut !== 0) {
+    if (mut & 1) sum ^= matrix[node];
+    mut >>>= 1;
+    node += 1;
+  }
+  return sum >>> 0;
+}
+
+function gf2MatrixSquare(square: Uint32Array, mat: Uint32Array): void {
+  for (let n = 0; n < GF2_DIM; n += 1) square[n] = gf2MatrixTimes(mat, mat[n]);
+}
+
+/** Port of zlib crc32_combine for two adjacent streams. */
+export function crc32Combine(crc1: number, crc2: number, len2: number): number {
+  if (len2 === 0) return crc1 >>> 0;
+  const even = new Uint32Array(GF2_DIM);
+  const odd = new Uint32Array(GF2_DIM);
+  odd[0] = 0xedb88320;
+  let row = 1;
+  for (let n = 1; n < GF2_DIM; n += 1) {
+    odd[n] = row;
+    row <<= 1;
+  }
+  gf2MatrixSquare(even, odd);
+  gf2MatrixSquare(odd, even);
+
+  let len = len2;
+  let c1 = crc1 >>> 0;
+  const c2 = crc2 >>> 0;
+  do {
+    gf2MatrixSquare(even, odd);
+    if (len & 1) c1 = gf2MatrixTimes(even, c1);
+    len >>>= 1;
+    if (len === 0) break;
+    gf2MatrixSquare(odd, even);
+    if (len & 1) c1 = gf2MatrixTimes(odd, c1);
+    len >>>= 1;
+  } while (len !== 0);
+  return (c1 ^ c2) >>> 0;
 }
 
 /** Convenience: apply an encoded ops stream to a base buffer. */

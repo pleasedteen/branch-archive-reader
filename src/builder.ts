@@ -202,7 +202,7 @@ export function buildGoodArchive(archiveId = 'replay-good'): BuiltArchive {
     }
 
     const { payload } = deltaPayload(ops);
-    const contentCrc = restored.crc32() >>> 0;
+    const contentCrc = restored.crc32Sync();
     contentByVersion.set(vid, restored);
     const header: RecordHeaderFields = {
       recordType: 2,
@@ -251,7 +251,7 @@ export function buildCorruptArchive(archiveId = 'replay-corrupt'): BuiltArchive 
   const h2: RecordHeaderFields = {
     recordType: 2, versionId: 2, parentId: 1, restoredSize: seg2.size,
     codec: CODEC_DEFLATE_RAW, payloadLength: dp2.payload.length, payloadCrc32: crc32(dp2.payload) >>> 0,
-    contentCrc32: seg2.crc32() >>> 0,
+    contentCrc32: seg2.crc32Sync(),
   };
   chunks.push(...standardRecordChunks({ header: h2, payload: dp2.payload }));
   expectations.push({ versionId: 2, parentId: 1, recordType: 2, status: 'readable', restoredSize: seg2.size, contentCrc: h2.contentCrc32 });
@@ -295,7 +295,7 @@ export function buildCorruptArchive(archiveId = 'replay-corrupt'): BuiltArchive 
   const h5: RecordHeaderFields = {
     recordType: 2, versionId: 5, parentId: 1, restoredSize: seg5.size,
     codec: CODEC_DEFLATE_RAW, payloadLength: dp5.payload.length, payloadCrc32: crc32(dp5.payload) >>> 0,
-    contentCrc32: seg5.crc32() >>> 0,
+    contentCrc32: seg5.crc32Sync(),
   };
   chunks.push(...standardRecordChunks({ header: h5, payload: dp5.payload }));
   expectations.push({ versionId: 5, parentId: 1, recordType: 2, status: 'readable', restoredSize: seg5.size, contentCrc: h5.contentCrc32 });
@@ -341,7 +341,7 @@ export function buildCorruptArchive(archiveId = 'replay-corrupt'): BuiltArchive 
   const h9: RecordHeaderFields = {
     recordType: 2, versionId: 9, parentId: 5, restoredSize: seg9.size,
     codec: CODEC_DEFLATE_RAW, payloadLength: dp9.payload.length, payloadCrc32: crc32(dp9.payload) >>> 0,
-    contentCrc32: seg9.crc32() >>> 0,
+    contentCrc32: seg9.crc32Sync(),
   };
   chunks.push(...standardRecordChunks({ header: h9, payload: dp9.payload }));
   expectations.push({ versionId: 9, parentId: 5, recordType: 2, status: 'readable', restoredSize: seg9.size, contentCrc: h9.contentCrc32 });
@@ -365,7 +365,7 @@ export function buildCorruptArchive(archiveId = 'replay-corrupt'): BuiltArchive 
   const h11: RecordHeaderFields = {
     recordType: 2, versionId: 11, parentId: 9, restoredSize: seg11.size,
     codec: CODEC_DEFLATE_RAW, payloadLength: dp11.payload.length, payloadCrc32: crc32(dp11.payload) >>> 0,
-    contentCrc32: seg11.crc32() >>> 0,
+    contentCrc32: seg11.crc32Sync(),
   };
   chunks.push(...standardRecordChunks({ header: h11, payload: dp11.payload }));
   expectations.push({ versionId: 11, parentId: 9, recordType: 2, status: 'readable', restoredSize: seg11.size, contentCrc: h11.contentCrc32 });
@@ -402,7 +402,7 @@ export function buildPauseArchive(archiveId = 'replay-pause'): BuiltArchive {
   const h2: RecordHeaderFields = {
     recordType: 2, versionId: 2, parentId: 1, restoredSize: seg2.size,
     codec: CODEC_DEFLATE_RAW, payloadLength: dp2.payload.length, payloadCrc32: crc32(dp2.payload) >>> 0,
-    contentCrc32: seg2.crc32() >>> 0,
+    contentCrc32: seg2.crc32Sync(),
   };
   chunks.push(...standardRecordChunks({ header: h2, payload: dp2.payload }));
   expectations.push({ versionId: 2, parentId: 1, recordType: 2, status: 'readable', restoredSize: seg2.size, contentCrc: h2.contentCrc32 });
@@ -443,3 +443,131 @@ export function buildTruncatedTailArchive(archiveId = 'replay-trunc'): Truncated
 
   return { archiveId, label, chunks, expectations, contentByVersion, goodVersionId: 1, partialVersionId: 2 };
 }
+
+/**
+ * Resynchronization matrix. Every damaged frame is followed by at least one
+ * still-locatable record except the deliberately cut last frame, so the two
+ * ambiguous short-tail classifications are both exercised:
+ *
+ *   v1  good tiny RAW FULL (0-byte payload boundary case baseline)
+ *   v2  RAW FULL whose 4-byte trailer is omitted -> MISSING_TRAILER_CHECKSUM,
+ *       followed by a good v3 that must be recovered by resync
+ *   v3  good RAW FULL
+ *   v4  RAW FULL cut 2 bytes early (body short)  -> MISSING_TRAILER_CHECKSUM,
+ *       followed by good v5
+ *   v5  good RAW FULL
+ *   v6  DELTA with a 3-byte-short body            -> MISSING_TRAILER_CHECKSUM,
+ *       followed by good v7
+ *   v7  good DELTA parent v5
+ *   v8  last frame cut mid-payload, nothing after -> RECORD_TRUNCATED
+ */
+export function buildResyncArchive(archiveId = 'replay-resync'): BuiltArchive {
+  const label = 'labarc replay: short-frame resync classification';
+  const chunks: Buffer[] = [writeArchiveHeader(label, 1700000004000)];
+  const expectations: VersionExpectation[] = [];
+  const contentByVersion = new Map<number, SegmentedContent>();
+
+  const fullRaw = (vid: number, size: number, seed: number): { header: RecordHeaderFields; payload: Buffer; content: SegmentedContent } => {
+    const payload = randomBuffer(size, seed);
+    const c = crc32(payload) >>> 0;
+    const header: RecordHeaderFields = {
+      recordType: 1, versionId: vid, parentId: 0, restoredSize: payload.length,
+      codec: CODEC_RAW, payloadLength: payload.length, payloadCrc32: c, contentCrc32: c,
+    };
+    return { header, payload, content: SegmentedContent.fromBuffer(payload) };
+  };
+
+  // v1: good tiny FULL (16 bytes).
+  {
+    const r = fullRaw(1, 16, 101);
+    chunks.push(...standardRecordChunks({ header: r.header, payload: r.payload }));
+    contentByVersion.set(1, r.content);
+    expectations.push({ versionId: 1, parentId: 0, recordType: 1, status: 'readable', restoredSize: 16, contentCrc: r.header.contentCrc32 });
+  }
+
+  // v2: FULL with trailer omitted (prefix declares header+payload, no +4).
+  {
+    const r = fullRaw(2, 24, 102);
+    const header = encodeRecordHeader(r.header);
+    const prefix = Buffer.alloc(4);
+    prefix.writeUInt32LE(RECORD_HEADER_SIZE + r.payload.length, 0);
+    chunks.push(prefix, header, r.payload);
+    expectations.push({ versionId: 2, parentId: 0, recordType: 1, status: 'corrupt', reason: 'MISSING_TRAILER_CHECKSUM', restoredSize: 24 });
+  }
+
+  // v3: good FULL recovered after v2's missing trailer.
+  {
+    const r = fullRaw(3, 32, 103);
+    chunks.push(...standardRecordChunks({ header: r.header, payload: r.payload }));
+    contentByVersion.set(3, r.content);
+    expectations.push({ versionId: 3, parentId: 0, recordType: 1, status: 'readable', restoredSize: 32, contentCrc: r.header.contentCrc32 });
+  }
+
+  // v4: FULL whose body is 2 bytes short (declared full length, bytes cut),
+  // immediately followed by v5's prefix -> resync finds v5.
+  {
+    const r = fullRaw(4, 40, 104);
+    const full = standardRecordChunks({ header: r.header, payload: r.payload });
+    // Drop the last 2 bytes of the trailer-bearing frame.
+    const lastIdx = full.length - 1;
+    const trimmedTrailer = full[lastIdx].subarray(0, TRAILER_SIZE - 2);
+    chunks.push(...full.slice(0, lastIdx), trimmedTrailer);
+    expectations.push({ versionId: 4, parentId: 0, recordType: 1, status: 'corrupt', reason: 'MISSING_TRAILER_CHECKSUM', restoredSize: 40 });
+  }
+
+  // v5: good FULL.
+  {
+    const r = fullRaw(5, 48, 105);
+    chunks.push(...standardRecordChunks({ header: r.header, payload: r.payload }));
+    contentByVersion.set(5, r.content);
+    expectations.push({ versionId: 5, parentId: 0, recordType: 1, status: 'readable', restoredSize: 48, contentCrc: r.header.contentCrc32 });
+  }
+
+  // v6: DELTA body 3 bytes short (missing most of trailer), then v7 follows.
+  {
+    const parent = contentByVersion.get(5)!;
+    const ops = [insertOp(8, Buffer.from('RESYNC-DELTA-MARKER', 'ascii'))];
+    const restored = forkSegments(parent).applyOps(ops);
+    const dp = deltaPayload(ops);
+    const header: RecordHeaderFields = {
+      recordType: 2, versionId: 6, parentId: 5, restoredSize: restored.size,
+      codec: CODEC_DEFLATE_RAW, payloadLength: dp.payload.length,
+      payloadCrc32: crc32(dp.payload) >>> 0, contentCrc32: restored.crc32Sync(),
+    };
+    const parts = recordFrameChunks(header, dp.payload);
+    const cutTrailer = parts.trailer.subarray(0, 1); // keep 1 of 4 trailer bytes
+    chunks.push(parts.prefix, parts.header, parts.payload, cutTrailer);
+    expectations.push({ versionId: 6, parentId: 5, recordType: 2, status: 'corrupt', reason: 'MISSING_TRAILER_CHECKSUM', restoredSize: restored.size });
+  }
+
+  // v7: good DELTA parent v5.
+  {
+    const parent = contentByVersion.get(5)!;
+    const ops = [insertOp(0, Buffer.from('RESYNC-GOOD-DELTA!!', 'ascii'))];
+    const restored = forkSegments(parent).applyOps(ops);
+    contentByVersion.set(7, restored);
+    const dp = deltaPayload(ops);
+    const header: RecordHeaderFields = {
+      recordType: 2, versionId: 7, parentId: 5, restoredSize: restored.size,
+      codec: CODEC_DEFLATE_RAW, payloadLength: dp.payload.length,
+      payloadCrc32: crc32(dp.payload) >>> 0, contentCrc32: restored.crc32Sync(),
+    };
+    chunks.push(...standardRecordChunks({ header, payload: dp.payload }));
+    expectations.push({ versionId: 7, parentId: 5, recordType: 2, status: 'readable', restoredSize: restored.size, contentCrc: header.contentCrc32 });
+  }
+
+  // v8: last frame cut mid-payload, no successor -> RECORD_TRUNCATED.
+  {
+    const r = fullRaw(8, 64, 108);
+    const header2 = encodeRecordHeader(r.header);
+    const frameLength = RECORD_HEADER_SIZE + r.payload.length + TRAILER_SIZE;
+    const prefix = Buffer.alloc(4);
+    prefix.writeUInt32LE(frameLength, 0);
+    const partial = r.payload.subarray(0, 10);
+    chunks.push(prefix, header2, partial);
+    expectations.push({ versionId: 8, parentId: 0, recordType: 1, status: 'corrupt', reason: 'RECORD_TRUNCATED', restoredSize: 64 });
+  }
+
+  return { archiveId, label, chunks, expectations, contentByVersion };
+}
+

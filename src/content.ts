@@ -5,11 +5,17 @@
  * The same code path is used by ingestion verification and HTTP reads, so a
  * version that passed ingestion is restored identically on later requests and
  * after a restart (everything needed lives in Store files).
+ *
+ * Memory model: the FULL root is represented by a windowed FileBlobSource (or
+ * a small in-memory source), never by a resident full-size buffer — even a
+ * 256 MiB RAW root stays on disk and only the requested ranges / CRC windows
+ * are read. DELTA payloads are small by construction and are decoded in
+ * memory; their splices add only small segments that share the root source.
  */
-import { SegmentedContent } from './delta';
-import { decodeOps } from './delta';
-import { decompressPayload, REASON, RECORD_TYPE_DELTA, RECORD_TYPE_FULL } from './format';
+import { SegmentedContent, BufferSegmentSource, decodeOps } from './delta';
+import { decompressPayload, REASON, RECORD_TYPE_DELTA, RECORD_TYPE_FULL, CODEC_RAW } from './format';
 import type { Store, VersionMeta } from './store';
+import type { SegmentSource } from './delta';
 
 export class VersionUnreadableError extends Error {
   constructor(
@@ -38,6 +44,47 @@ export async function restoreVersion(store: Store, archiveId: string, versionId:
   if (meta.status !== 'readable') throw new VersionUnreadableError(meta);
   const content = await restoreChain(store, archiveId, meta);
   return { meta, content };
+}
+
+/**
+ * Open a readable version's payload as a SegmentSource. Large blobs use the
+ * pooled descriptor + windowed reads; small blobs are served from the Store's
+ * memory LRU after codec handling.
+ */
+async function payloadSource(store: Store, archiveId: string, meta: VersionMeta): Promise<SegmentSource> {
+  const size = meta.payloadLength;
+  if (meta.codec === CODEC_RAW) {
+    if (size <= 1 * 1024 * 1024) {
+      const buf = await store.readBlob(archiveId, meta.versionId);
+      return new BufferSegmentSource(buf);
+    }
+    const handle = await store.openBlobSource(archiveId, meta.versionId, size);
+    // Adapt the windowed handle to the SegmentSource contract.
+    return {
+      read: (start: number, length: number) => handle.readWindow(start, length),
+      crc32: (start: number, length: number) => handle.crcWindow(start, length),
+      writeRange: async (writable, start, length) => {
+        const windowSize = 256 * 1024;
+        let remaining = length;
+        let offset = start;
+        while (remaining > 0) {
+          const n = Math.min(windowSize, remaining);
+          const chunk = await handle.readWindow(offset, n);
+          if (chunk.length === 0) throw new Error('unexpected EOF in blob range');
+          if (!writable.write(chunk)) {
+            await new Promise<void>((resolve) => writable.once('drain', () => resolve()));
+          }
+          offset += chunk.length;
+          remaining -= chunk.length;
+        }
+      },
+    };
+  }
+  // Compressed payloads in this deployment are small (deltas / compact FULLs);
+  // inflate them once into a memory source.
+  const payload = await store.readBlob(archiveId, meta.versionId);
+  const decoded = decompressPayload(payload, meta.codec);
+  return new BufferSegmentSource(decoded);
 }
 
 /**
@@ -76,9 +123,8 @@ export async function restoreChain(store: Store, archiveId: string, target: Vers
 
   const root = chain[chain.length - 1];
   if (!root.blob) throw new Error(`readable root ${root.versionId} has no blob`);
-  const rootPayload = await store.readBlob(archiveId, root.versionId);
-  const rootContent = decompressPayload(rootPayload, root.codec);
-  const content = SegmentedContent.fromBuffer(rootContent);
+  const rootSrc = await payloadSource(store, archiveId, root);
+  const content = SegmentedContent.fromSource(rootSrc, root.restoredSize);
 
   for (let i = chain.length - 2; i >= 0; i -= 1) {
     const delta = chain[i];
